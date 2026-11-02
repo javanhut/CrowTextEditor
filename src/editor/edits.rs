@@ -1,6 +1,6 @@
 //! Finding a character on the line (`f` `t` `F` `T`, `A-.`), and the edits
-//! that rewrite every selection where it stands: `r`, the case commands, and
-//! `>` / `<`.
+//! that rewrite every selection where it stands: `r`, the case commands,
+//! `>` / `<`, and moving lines with `Alt-Down` / `Alt-Up`.
 //!
 //! None of these run once per cursor through `dispatch_per_cursor`: each
 //! builds one transaction over every selection, so a multi-cursor edit is a
@@ -13,6 +13,16 @@ use crate::config::tab_width;
 use crate::position;
 use crate::transaction::Transaction;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// One selection as an edit sees it: the chars it covers, and how to put it
+/// back afterwards — facing backward, or a bare caret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub from: usize,
+    pub to: usize,
+    pub backward: bool,
+    pub caret: bool,
+}
 
 /// Which way `f`/`t`/`F`/`T` look, and whether they stop short of the char.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,57 +135,68 @@ impl Editor {
         }
     }
 
-    /// Replace the text of every selection — or the character under a bare
-    /// caret — with `f` of it, as one transaction. Afterwards each selection
-    /// covers its new text, facing the way it did; a caret stays a caret.
-    pub(crate) fn rewrite_selections(&mut self, f: impl Fn(&str) -> String) {
-        self.keep_selection = true;
+    /// Every selection as an edit sees it, primary first: the range it
+    /// covers, which is the character under a bare caret.
+    pub(crate) fn selection_spans(&self) -> Vec<Span> {
         let doc = self.doc();
         let t = doc.text.slice(..);
         let len = doc.text.len_chars();
-        // (from, to, backward, caret) per selection, primary first.
-        let sels: Vec<(usize, usize, bool, bool)> = std::iter::once((doc.anchor, doc.cursor))
+        std::iter::once((doc.anchor, doc.cursor))
             .chain(doc.extra.iter().copied())
             .map(|(a, c)| {
                 let (a, c) = (a.min(len), c.min(len));
                 if a == c {
-                    (c, position::next_grapheme_boundary(t, c), false, true)
+                    Span {
+                        from: c,
+                        to: position::next_grapheme_boundary(t, c),
+                        backward: false,
+                        caret: true,
+                    }
                 } else {
-                    (
-                        position::grapheme_floor(t, a.min(c)),
-                        position::grapheme_ceil(t, a.max(c)),
-                        a > c,
-                        false,
-                    )
+                    Span {
+                        from: position::grapheme_floor(t, a.min(c)),
+                        to: position::grapheme_ceil(t, a.max(c)),
+                        backward: a > c,
+                        caret: false,
+                    }
                 }
             })
-            .collect();
-        let mut order: Vec<(usize, usize)> = sels.iter().map(|s| (s.0, s.1)).collect();
-        order.sort_unstable();
-        order.dedup();
+            .collect()
+    }
+
+    /// Replace each span's range with the string at the same index, as one
+    /// transaction; an empty span is an insertion. Spans that overlap one
+    /// already taken are left alone. Afterwards each selection covers its
+    /// new text, facing the way it did, and a caret stays a caret.
+    pub(crate) fn replace_spans(&mut self, spans: &[Span], new: &[String]) {
+        self.keep_selection = true;
+        let doc = self.doc();
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.sort_by_key(|&i| (spans[i].from, spans[i].to));
         let mut changes = Vec::new();
-        let mut last = 0;
-        for (from, to) in order {
-            if from < last || from == to {
-                continue; // overlapping another selection, or nothing there
+        let mut taken: Option<(usize, usize)> = None;
+        for i in order {
+            let Span { from, to, .. } = spans[i];
+            if let Some((f, t)) = taken {
+                if (f, t) == (from, to) || from < t {
+                    continue; // the same range again, or overlapping one
+                }
             }
-            let old = t.slice(from..to).to_string();
-            let new = f(&old);
-            if new != old {
-                changes.push((from, to, Some(new)));
+            taken = Some((from, to));
+            if doc.text.slice(from..to) != new[i].as_str() {
+                changes.push((from, to, Some(new[i].clone())));
             }
-            last = to;
         }
         if changes.is_empty() {
             return;
         }
         let tx = Transaction::change(&doc.text, changes);
-        let mapped: Vec<(usize, usize)> = sels
+        let mapped: Vec<(usize, usize)> = spans
             .iter()
-            .map(|&(from, to, backward, caret)| {
-                let s = tx.map_pos(from, true);
-                let e = tx.map_pos(to, false);
-                match (caret, backward) {
+            .map(|span| {
+                let s = tx.map_pos(span.from, true);
+                let e = tx.map_pos(span.to, false);
+                match (span.caret, span.backward) {
                     (true, _) => (s, s),
                     (false, true) => (e, s),
                     (false, false) => (s, e),
@@ -187,6 +208,38 @@ impl Editor {
         (doc.anchor, doc.cursor) = mapped[0];
         doc.extra = mapped[1..].to_vec();
         doc.dedupe_cursors();
+    }
+
+    /// Replace the text of every selection — or the character under a bare
+    /// caret — with `f` of it, as one transaction.
+    pub(crate) fn rewrite_selections(&mut self, f: impl Fn(&str) -> String) {
+        let spans = self.selection_spans();
+        let text = &self.doc().text;
+        let new: Vec<String> = spans
+            .iter()
+            .map(|s| f(&text.slice(s.from..s.to).to_string()))
+            .collect();
+        self.replace_spans(&spans, &new);
+    }
+
+    /// The lines any selection touches, in order. A selection ending at a
+    /// line start doesn't touch that line.
+    pub(crate) fn touched_lines(&self) -> BTreeSet<usize> {
+        let doc = self.doc();
+        let len = doc.text.len_chars();
+        let last_line = doc.line_count().saturating_sub(1);
+        let mut lines = BTreeSet::new();
+        for (a, c) in std::iter::once((doc.anchor, doc.cursor)).chain(doc.extra.iter().copied()) {
+            let (s, e) = (a.min(c).min(len), a.max(c).min(len));
+            let first = doc.text.char_to_line(s).min(last_line);
+            let last = if e > s {
+                doc.text.char_to_line(e - 1).min(last_line)
+            } else {
+                first
+            };
+            lines.extend(first..=last);
+        }
+        lines
     }
 
     /// `r`: every selected character becomes `c`. Line breaks stay, so a
@@ -206,23 +259,13 @@ impl Editor {
     pub(crate) fn shift_lines(&mut self, indent: bool) {
         let count = self.take_count();
         self.keep_selection = true;
+        let lines = self.touched_lines();
         let doc = self.doc();
         let len = doc.text.len_chars();
         let sels: Vec<(usize, usize)> = std::iter::once((doc.anchor, doc.cursor))
             .chain(doc.extra.iter().copied())
             .map(|(a, c)| (a.min(len), c.min(len)))
             .collect();
-        let mut lines = BTreeSet::new();
-        for &(a, c) in &sels {
-            let (s, e) = (a.min(c), a.max(c));
-            let first = doc.text.char_to_line(s);
-            let last = if e > s {
-                doc.text.char_to_line(e - 1)
-            } else {
-                first
-            };
-            lines.extend(first..=last);
-        }
         let Some(&first) = lines.first() else {
             return;
         };
@@ -284,6 +327,127 @@ impl Editor {
         doc.extra = mapped[1..].to_vec();
         doc.goal_col = None;
         doc.dedupe_cursors();
+    }
+}
+
+impl Editor {
+    /// `Alt-Down` / `Alt-Up`: move the lines the selections touch down or up past
+    /// their neighbour, `count` times. Each run of adjacent lines moves as a
+    /// block, the selections ride along, and nothing moves once a block
+    /// would leave the buffer.
+    pub(crate) fn move_lines(&mut self, down: bool) {
+        let count = self.take_count();
+        self.keep_selection = true;
+        for _ in 0..count {
+            if !self.move_lines_once(down) {
+                let edge = if down { "bottom" } else { "top" };
+                self.set_status(format!("already at the {edge}"));
+                break;
+            }
+        }
+        self.doc_mut().goal_col = None;
+    }
+
+    fn move_lines_once(&mut self, down: bool) -> bool {
+        let lines = self.touched_lines();
+        let doc = self.doc();
+        let line_count = doc.line_count();
+        // Runs of adjacent lines, as (first, last).
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for line in lines {
+            match blocks.last_mut() {
+                Some((_, last)) if *last + 1 == line => *last = line,
+                _ => blocks.push((line, line)),
+            }
+        }
+        let (Some(&(top, _)), Some(&(_, bottom))) = (blocks.first(), blocks.last()) else {
+            return false;
+        };
+        if (down && bottom + 1 >= line_count) || (!down && top == 0) {
+            return false;
+        }
+        let content = |l: usize| {
+            doc.text
+                .slice(doc.line_start(l)..doc.line_end(l))
+                .to_string()
+        };
+        let joined = |a: usize, b: usize| (a..=b).map(content).collect::<Vec<_>>().join("\n");
+
+        // Each block swaps places with the line past it. The region is the
+        // block and that line, without the last one's line break, so the
+        // buffer's final newline (or its absence) never moves. Positions
+        // map by hand: inside a replaced region `map_pos` can only collapse.
+        let mut changes = Vec::new();
+        // (from, to, shift): positions in from..=to move by shift.
+        let mut moves: Vec<(usize, usize, isize)> = Vec::new();
+        for &(a, b) in &blocks {
+            let (bs, be) = (doc.line_start(a), doc.line_end(b));
+            if down {
+                let other = b + 1;
+                let (os, oe) = (doc.line_start(other), doc.line_end(other));
+                changes.push((
+                    bs,
+                    oe,
+                    Some(format!("{}\n{}", content(other), joined(a, b))),
+                ));
+                // The block, up to and including where the line past it
+                // starts: a whole-line selection ends there.
+                moves.push((bs, os, (oe - os + 1) as isize));
+                moves.push((os + 1, oe, -((os - bs) as isize)));
+            } else {
+                let other = a - 1;
+                let os = doc.line_start(other);
+                changes.push((
+                    os,
+                    be,
+                    Some(format!("{}\n{}", joined(a, b), content(other))),
+                ));
+                moves.push((bs, be + 1, -((bs - os) as isize)));
+                moves.push((os, bs - 1, (be - bs + 1) as isize));
+            }
+        }
+        let len = doc.text.len_chars();
+        let map = |p: usize| -> usize {
+            let shift = moves
+                .iter()
+                .find(|&&(from, to, _)| (from..=to).contains(&p))
+                .map_or(0, |m| m.2);
+            (p as isize + shift).clamp(0, len as isize) as usize
+        };
+        let at_line_start = |p: usize| p == doc.line_start(doc.text.char_to_line(p));
+        let sels: Vec<(usize, usize)> = std::iter::once((doc.anchor, doc.cursor))
+            .chain(doc.extra.iter().copied())
+            .map(|(a, c)| (a.min(len), c.min(len)))
+            .collect();
+        // Whole lines ending at the end of a buffer with no final newline:
+        // moved up, the end lands on the line break it now has after it,
+        // and has to step over it to stay whole lines.
+        let whole_at_eof: Vec<bool> = sels
+            .iter()
+            .map(|&(a, c)| a != c && a.max(c) == len && at_line_start(a.min(c)))
+            .collect();
+        let mapped: Vec<(usize, usize)> = sels.iter().map(|&(a, c)| (map(a), map(c))).collect();
+        let tx = Transaction::change(&doc.text, changes);
+        let doc = self.doc_mut();
+        doc.apply(tx, mapped[0].1);
+        let mapped: Vec<(usize, usize)> = mapped
+            .into_iter()
+            .zip(whole_at_eof)
+            .map(|((a, c), whole)| {
+                let step = |p: usize| {
+                    let over = whole && p < len && doc.text.char(p) == '\n';
+                    p + usize::from(over)
+                };
+                if a > c {
+                    (step(a), c)
+                } else {
+                    (a, step(c))
+                }
+            })
+            .collect();
+        (doc.anchor, doc.cursor) = mapped[0];
+        doc.extra = mapped[1..].to_vec();
+        true
     }
 }
 
@@ -480,6 +644,65 @@ mod tests {
         let doc = editor.doc();
         assert_eq!((doc.anchor, doc.cursor), (4, 0));
         assert_eq!(selected(&editor), "abc ");
+    }
+
+    #[test]
+    fn moving_lines_carries_the_cursor_and_selection() {
+        let mut editor = editor_with("one\ntwo\nthree\n");
+        press(&mut editor, "l A-<down>");
+        assert_eq!(text(&editor), "two\none\nthree\n");
+        assert_eq!(editor.doc().cursor_line_col(), (1, 1), "still on the 'n'");
+        press(&mut editor, "A-<down>");
+        assert_eq!(
+            text(&editor),
+            "two\nthree\none\n",
+            "the final newline stays put"
+        );
+        press(&mut editor, "A-<down>");
+        assert_eq!(text(&editor), "two\nthree\none\n");
+        assert!(editor.status.contains("bottom"));
+        press(&mut editor, "2 A-<up>");
+        assert_eq!(text(&editor), "one\ntwo\nthree\n");
+        press(&mut editor, "u");
+        assert_eq!(
+            text(&editor),
+            "two\nthree\none\n",
+            "a count is one undo step"
+        );
+
+        // A block of whole lines moves as one, still selected; no newline
+        // at the end of the buffer is no problem either.
+        let mut editor = editor_with("a\nb\nc\nd");
+        press(&mut editor, "V j A-<down>");
+        assert_eq!(text(&editor), "c\na\nb\nd");
+        assert_eq!(selected(&editor), "a\nb\n");
+        press(&mut editor, "A-<down>");
+        assert_eq!(text(&editor), "c\nd\na\nb");
+        assert_eq!(selected(&editor), "a\nb");
+        press(&mut editor, "A-<up> A-<up>");
+        assert_eq!(text(&editor), "a\nb\nc\nd");
+        assert_eq!(selected(&editor), "a\nb\n");
+    }
+
+    #[test]
+    fn moving_lines_at_every_cursor() {
+        let mut editor = editor_with("1\nx\n2\ny\n3");
+        press(&mut editor, "ga s [xy] <enter>");
+        assert_eq!(editor.selections().len(), 2);
+        press(&mut editor, "A-<up>");
+        assert_eq!(text(&editor), "x\n1\ny\n2\n3");
+        let doc = editor.doc();
+        let mut on: Vec<String> = editor
+            .selections()
+            .iter()
+            .map(|&(s, e)| doc.text.slice(s..e).to_string())
+            .collect();
+        on.sort();
+        assert_eq!(on, ["x", "y"], "each selection rode along");
+        // Adjacent cursors are one block.
+        let mut editor = editor_with("a\nb\nc");
+        press(&mut editor, "j C A-<up>");
+        assert_eq!(text(&editor), "b\nc\na");
     }
 
     #[test]

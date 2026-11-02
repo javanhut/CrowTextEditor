@@ -6,6 +6,7 @@
 
 use crate::config::tab_width;
 use crate::document::Document;
+use crate::editor::shell::ShellMode;
 use crate::editor::{selections, CharWait, Editor, Mode, SelectPrompt};
 use crate::position::{self, CharClass};
 use crate::transaction::Transaction;
@@ -134,6 +135,11 @@ commands! {
     delete_line => "delete the current line into the register (dd, xx)",
     delete_to_line_end => "delete to the end of the line",
     join_lines => "join this line with the next",
+    move_lines_down => "move the selected lines down one, past the line below (Alt-Down)",
+    move_lines_up => "move the selected lines up one, past the line above (Alt-Up)",
+    shell_pipe => "pipe each selection (or the cursor line) through a shell command, replacing it with the output (|)",
+    shell_insert_output => "insert a shell command's output before each selection (!)",
+    shell_append_output => "insert a shell command's output after each selection (A-!)",
     replace_char => "replace every selected character with the next one typed — r then the char",
     switch_case => "swap the case of the selection, or of the character under the cursor",
     lowercase => "lowercase the selection, or the character under the cursor",
@@ -1402,6 +1408,26 @@ fn lowercase(editor: &mut Editor) {
 
 fn uppercase(editor: &mut Editor) {
     editor.rewrite_selections(str::to_uppercase);
+}
+
+fn move_lines_down(editor: &mut Editor) {
+    editor.move_lines(true);
+}
+
+fn move_lines_up(editor: &mut Editor) {
+    editor.move_lines(false);
+}
+
+fn shell_pipe(editor: &mut Editor) {
+    editor.shell_prompt(ShellMode::Pipe);
+}
+
+fn shell_insert_output(editor: &mut Editor) {
+    editor.shell_prompt(ShellMode::Insert);
+}
+
+fn shell_append_output(editor: &mut Editor) {
+    editor.shell_prompt(ShellMode::Append);
 }
 
 fn indent(editor: &mut Editor) {

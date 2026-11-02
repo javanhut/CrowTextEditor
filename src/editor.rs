@@ -22,6 +22,7 @@ mod picker_keys;
 pub(crate) mod refactor;
 mod repeat;
 pub(crate) mod selections;
+pub(crate) mod shell;
 mod terminal_split;
 mod tools;
 mod tree;
@@ -414,6 +415,11 @@ impl Default for Keymaps {
         normal.bind_str("A-`", "uppercase");
         normal.bind_str(">", "indent");
         normal.bind_str("<", "dedent");
+        normal.bind_str("A-<down>", "move_lines_down");
+        normal.bind_str("A-<up>", "move_lines_up");
+        normal.bind_str("|", "shell_pipe");
+        normal.bind_str("!", "shell_insert_output");
+        normal.bind_str("A-!", "shell_append_output");
 
         // jumps
         normal.bind_str("C-o", "jump_back");
@@ -1708,6 +1714,9 @@ impl Editor {
         "rename",
         "recover",
         "recover!",
+        "pipe",
+        "insert-output",
+        "append-output",
     ];
 
     /// Fuzzy matches for the command word being typed at the `:` prompt.
@@ -1902,6 +1911,9 @@ impl Editor {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next();
+        // Everything after the command word, spaces and all, for the
+        // commands that take a whole shell line.
+        let rest = line[cmd.len()..].trim_start();
 
         match cmd {
             // The bang on a write means "the file moved under me and I still
@@ -1952,6 +1964,9 @@ impl Editor {
                 None => self.set_status("Usage: :rename <new name>"),
             },
             "recover" => self.recover_swap(),
+            "pipe" => self.shell_command(shell::ShellMode::Pipe, rest),
+            "insert-output" => self.shell_command(shell::ShellMode::Insert, rest),
+            "append-output" => self.shell_command(shell::ShellMode::Append, rest),
             "recover!" => {
                 self.doc_mut().remove_swap();
                 self.set_status("swap file discarded");

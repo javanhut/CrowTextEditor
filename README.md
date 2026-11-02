@@ -83,6 +83,14 @@ into `syntax.rs` instead — keywords, `<type>` annotations, strings, comments,
 `oxigen-lsp` and `oxigen fmt` are wired up by default like every other
 language; `:install oxigen-lsp` builds them from the language's own repo.
 
+The shell is a text filter. `|` runs each selection through a command and
+puts the output in its place — `| sort`, `| jq .`, `| column -t`, `| base64` —
+and `!` / `A-!` insert a command's output before / after each selection, run
+once per cursor so `!uuidgen` gives each its own. They open the `:` prompt with
+`pipe ` (or `insert-output ` / `append-output `) typed, so Up recalls earlier
+ones. Commands run under `sh -c`; one that fails changes nothing and says
+why, and one still running after ten seconds is stopped.
+
 Selections are a set you can work on as a set: `A-s` splits them into one per
 line, `A-S` splits them on a regex, `A-k` keeps only the ones matching a
 pattern and `A-K` drops those, `&` lines them up in a column, `_` trims their
@@ -285,6 +293,8 @@ an emoji ZWJ sequence or a combining stack.
 | `r` _(then a char)_                | replace every selected character with it, at every cursor; line breaks stay |
 | `~` `` ` `` `` A-` ``              | swap case / lowercase / uppercase the selection (or the character under the cursor) |
 | `>` `<`                            | indent / outdent every line the selections touch (`3>` three levels); `.` repeats |
+| `A-<down>` `A-<up>`                | move the selected lines down / up past their neighbour, at every cursor (`3 A-<down>`) |
+| `\|` `!` `A-!`                     | pipe each selection through a shell command (a bare cursor pipes its line) / insert a command's output before / after each — `\| sort`, `!date`, `!uuidgen` at every cursor |
 | `u` `C-r`                          | undo / redo                                                                                                                                                                                                                                 |
 | `gn` `gp`                          | next / previous buffer                                                                                                                                                                                                                      |
 | `gd` `gr` `K`                      | goto definition / list references / hover (LSP) |
