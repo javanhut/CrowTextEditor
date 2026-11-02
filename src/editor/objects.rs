@@ -1,4 +1,4 @@
-//! What the character after `mi`, `ma`, `md`, `mr`, `q` and `@` does.
+//! What the character after `mi`, `ma`, `md`, `mr`, `q`, `@`, `f`/`t` and `r` does.
 
 use super::*;
 use crate::transaction::Transaction;
@@ -20,6 +20,11 @@ impl Editor {
                 self.set_status(format!("recording @{c} — q stops"));
             }
             CharWait::MacroPlay(count) => self.play_macro(c, count),
+            CharWait::Find(find, count) => self.find_char(find, c, count, false),
+            CharWait::Replace => {
+                self.replace_chars(c);
+                self.doc_mut().commit_undo_group();
+            }
         }
         // The key naming the register runs outside the keymap, so it has to
         // say what it was itself. Without this, the macro's own last command

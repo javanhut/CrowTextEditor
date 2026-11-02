@@ -250,9 +250,13 @@ an emoji ZWJ sequence or a combining stack.
 | `h` `j` `k` `l`                    | move, collapsing the selection (arrows work too); `h`/`l` wrap to the previous/next line                                                                                                                                                    |
 | `%`                                | jump to the bracket matching the one under the cursor; the match also glows whenever the cursor sits on a bracket                                                                                                                           |
 | `w` `b` `e`                        | select to next word / previous word / word end                                                                                                                                                                                              |
+| `W` `B` `E`                        | the same over WORDs — split only by whitespace, so `foo.bar(x)` is one |
+| `f` `t` `F` `T` _(then a char)_    | select to / up to the next or previous such character on the line (`2f,` the second); `A-.` repeats it |
 | `V`                                | line mode: select the line, then `j`/`k` (or any motion) extend by whole lines, as in vim; status shows `LINE`                                                                                                                             |
 | `v`                                | select the character under the cursor, then grow or shrink the selection with motions (status shows `SELECT`)                                                                                                                               |
 | `;`                                | collapse the selection to the cursor                                                                                                                                                                                                        |
+| `A-;`                              | flip the selection, so motions grow it from the other end |
+| `ga`                               | select the whole buffer |
 | `mi` `ma` _(then an object)_       | select inside / around: `(` `[` `{` `<` `"` `'` `` ` ``, `w` word, `W` WORD, `p` paragraph, `f` function, `t` type, `a` argument, `c` comment; again grows outwards |
 | `md` `mr` _(then a pair)_          | delete / replace the surrounding pair — `md(`, `mr"'` |
 | `.`                                | repeat the last change where the cursor is now (`3.` three times) |
@@ -265,6 +269,7 @@ an emoji ZWJ sequence or a combining stack.
 | `C` `A-C`                          | add a cursor on the next / previous line                                                                                                                                                                                                    |
 | `,`                                | drop the extra cursors (`Esc` in normal mode too)                                                                                                                                                                                           |
 | `/` `n` `N`                        | incremental regex search; next / previous match                                                                                                                                                                                             |
+| `*`                                | search for the word under the cursor (whole word) or the selection, and jump to the next one |
 | `s`                                | select every match within the selection (or buffer)                                                                                                                                                                                         |
 | `"x`                               | use register `x` for the next cut/copy/paste                                                                                                                                                                                                |
 | `d` `x` `c`                        | cut / cut / copy the selection; `S` changes it                                                                                                                                                                                              |
@@ -277,6 +282,9 @@ an emoji ZWJ sequence or a combining stack.
 | `C-w v` `C-w s` `C-w w` `C-w q`    | split side-by-side / stacked, cycle, close                                                                                                                                                                                                  |
 | `i` `I` `a` `A` `o` `O`            | enter insert mode                                                                                                                                                                                                                           |
 | `D` `J`                            | delete to line end, join                                                                                                                                                                                                                    |
+| `r` _(then a char)_                | replace every selected character with it, at every cursor; line breaks stay |
+| `~` `` ` `` `` A-` ``              | swap case / lowercase / uppercase the selection (or the character under the cursor) |
+| `>` `<`                            | indent / outdent every line the selections touch (`3>` three levels); `.` repeats |
 | `u` `C-r`                          | undo / redo                                                                                                                                                                                                                                 |
 | `gn` `gp`                          | next / previous buffer                                                                                                                                                                                                                      |
 | `gd` `gr` `K`                      | goto definition / list references / hover (LSP) |

@@ -12,6 +12,7 @@ use crate::terminal::{Terminal, Wake};
 use crate::search;
 
 mod completion;
+pub(crate) mod edits;
 mod jumps;
 mod lsp_features;
 mod lsp_glue;
@@ -62,6 +63,10 @@ pub enum CharWait {
     MacroRecord,
     /// `@`: replay the named macro this many times.
     MacroPlay(usize),
+    /// `f` `t` `F` `T`: select to the count'th such character on the line.
+    Find(edits::Find, usize),
+    /// `r`: replace every selected character with the typed one.
+    Replace,
 }
 
 /// Which selection operation the regex prompt is collecting a pattern for.
@@ -327,6 +332,14 @@ impl Default for Keymaps {
         normal.bind_str("w", "select_word_next");
         normal.bind_str("b", "select_word_prev");
         normal.bind_str("e", "select_word_end");
+        normal.bind_str("W", "select_long_word_next");
+        normal.bind_str("B", "select_long_word_prev");
+        normal.bind_str("E", "select_long_word_end");
+        normal.bind_str("f", "find_next_char");
+        normal.bind_str("t", "till_next_char");
+        normal.bind_str("F", "find_prev_char");
+        normal.bind_str("T", "till_prev_char");
+        normal.bind_str("A-.", "repeat_find");
         normal.bind_str("gg", "goto_file_start");
         normal.bind_str("G", "goto_file_end");
         normal.bind_str("%", "goto_matching_bracket");
@@ -390,6 +403,17 @@ impl Default for Keymaps {
         normal.bind_str(")", "rotate_selections_forward");
         normal.bind_str("(", "rotate_selections_backward");
         normal.bind_str("_", "trim_selections");
+        normal.bind_str("A-;", "flip_selections");
+        normal.bind_str("ga", "select_all");
+        normal.bind_str("*", "search_selection");
+
+        // rewriting the selections in place
+        normal.bind_str("r", "replace_char");
+        normal.bind_str("~", "switch_case");
+        normal.bind_str("`", "lowercase");
+        normal.bind_str("A-`", "uppercase");
+        normal.bind_str(">", "indent");
+        normal.bind_str("<", "dedent");
 
         // jumps
         normal.bind_str("C-o", "jump_back");
@@ -530,6 +554,8 @@ pub struct Editor {
     pub awaiting_surround: bool,
     /// Another key is waiting for a character (text objects, macros…).
     pub awaiting_char: Option<CharWait>,
+    /// The last `f`/`t`/`F`/`T` and its character, for `A-.`.
+    pub last_find: Option<(edits::Find, char)>,
     /// The search prompt is collecting a pattern for a selection operation.
     pub select_prompt: Option<SelectPrompt>,
     /// `.`: the inputs of the last change, and of the command in progress.
@@ -741,6 +767,7 @@ impl Editor {
             awaiting_register: false,
             awaiting_surround: false,
             awaiting_char: None,
+            last_find: None,
             select_prompt: None,
             last_change: Vec::new(),
             change_keys: Vec::new(),

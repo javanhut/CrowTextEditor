@@ -40,6 +40,17 @@ commands! {
     select_word_next => "select to the start of the next word",
     select_word_prev => "select back to the start of the previous word",
     select_word_end => "select through the end of the current word",
+    select_long_word_next => "select to the start of the next WORD (words split only by whitespace)",
+    select_long_word_prev => "select back to the start of the previous WORD",
+    select_long_word_end => "select through the end of the current WORD",
+    find_next_char => "select through the next given character on the line — f then the char",
+    till_next_char => "select up to the next given character on the line — t then the char",
+    find_prev_char => "select back through the previous given character on the line — F then the char",
+    till_prev_char => "select back up to the previous given character on the line — T then the char",
+    repeat_find => "repeat the last f / t / F / T from the cursor",
+    select_all => "select the whole buffer",
+    flip_selections => "swap each selection's anchor and cursor, to grow it from the other end",
+    search_selection => "search for the selection, or the word under the cursor, and jump to the next match",
     select_line => "select the current line; repeat to extend",
     visual_line => "line mode: select the line, then j/k and other motions extend by whole lines",
     expand_selection => "expand the selection to the enclosing syntax node",
@@ -123,6 +134,12 @@ commands! {
     delete_line => "delete the current line into the register (dd, xx)",
     delete_to_line_end => "delete to the end of the line",
     join_lines => "join this line with the next",
+    replace_char => "replace every selected character with the next one typed — r then the char",
+    switch_case => "swap the case of the selection, or of the character under the cursor",
+    lowercase => "lowercase the selection, or the character under the cursor",
+    uppercase => "uppercase the selection, or the character under the cursor",
+    indent => "indent the selected lines one level (3> for three)",
+    dedent => "outdent the selected lines one level (3< for three)",
     undo => "undo the last change",
     redo => "redo the last undone change",
 
@@ -279,6 +296,9 @@ pub static PER_CURSOR: &[&str] = &[
     "select_word_next",
     "select_word_prev",
     "select_word_end",
+    "select_long_word_next",
+    "select_long_word_prev",
+    "select_long_word_end",
     "select_line",
     "visual_line",
     "expand_selection",
@@ -450,9 +470,9 @@ fn extend_mode(editor: &mut Editor) {
 
 /// Where a word selection starts: the caret, or the character after it when
 /// the caret sits on the last character of a word.
-fn step_off_edge(doc: &Document, head: usize, forward: bool) -> usize {
+fn step_off_edge(doc: &Document, head: usize, forward: bool, big: bool) -> usize {
     let len = doc.text.len_chars();
-    let class = |p: usize| position::classify(doc.text.char(p));
+    let class = |p: usize| class_at(doc, p, big);
     if forward && head + 1 < len && class(head) != class(head + 1) {
         head + 1
     } else if !forward && head > 0 && head < len && class(head - 1) != class(head) {
@@ -463,57 +483,84 @@ fn step_off_edge(doc: &Document, head: usize, forward: bool) -> usize {
 }
 
 fn select_word_next(editor: &mut Editor) {
-    let count = editor.take_count();
-    editor.keep_selection = true;
-    let extend = editor.extend;
-    let doc = editor.doc_mut();
-    for _ in 0..count {
-        if extend {
-            doc.cursor = next_word_start(doc, doc.cursor);
-        } else {
-            let head = selections::head(doc.text.slice(..), (doc.anchor, doc.cursor));
-            doc.anchor = step_off_edge(doc, head, true);
-            doc.cursor = next_word_start(doc, doc.anchor);
-        }
-    }
-    doc.goal_col = None;
+    word_next(editor, false);
 }
 
 fn select_word_prev(editor: &mut Editor) {
+    word_prev(editor, false);
+}
+
+fn select_word_end(editor: &mut Editor) {
+    word_end_motion(editor, false);
+}
+
+// W/B/E: the same, over WORDs — runs of anything but whitespace, so
+// `foo.bar(x)` is one of them.
+
+fn select_long_word_next(editor: &mut Editor) {
+    word_next(editor, true);
+}
+
+fn select_long_word_prev(editor: &mut Editor) {
+    word_prev(editor, true);
+}
+
+fn select_long_word_end(editor: &mut Editor) {
+    word_end_motion(editor, true);
+}
+
+fn word_next(editor: &mut Editor, big: bool) {
     let count = editor.take_count();
     editor.keep_selection = true;
     let extend = editor.extend;
     let doc = editor.doc_mut();
     for _ in 0..count {
         if extend {
-            doc.cursor = prev_word_start(doc, doc.cursor);
+            doc.cursor = next_word_start(doc, doc.cursor, big);
         } else {
-            // Backward: the caret is the cursor, the anchor is half-open.
-            let start = step_off_edge(doc, doc.cursor, false);
-            doc.anchor = position::next_grapheme_boundary(doc.text.slice(..), start);
-            doc.cursor = prev_word_start(doc, doc.anchor);
+            let head = selections::head(doc.text.slice(..), (doc.anchor, doc.cursor));
+            doc.anchor = step_off_edge(doc, head, true, big);
+            doc.cursor = next_word_start(doc, doc.anchor, big);
         }
     }
     doc.goal_col = None;
 }
 
-fn select_word_end(editor: &mut Editor) {
+fn word_prev(editor: &mut Editor, big: bool) {
     let count = editor.take_count();
     editor.keep_selection = true;
     let extend = editor.extend;
     let doc = editor.doc_mut();
     for _ in 0..count {
         if extend {
-            doc.cursor = word_end(doc, doc.cursor);
+            doc.cursor = prev_word_start(doc, doc.cursor, big);
+        } else {
+            // Backward: the caret is the cursor, the anchor is half-open.
+            let start = step_off_edge(doc, doc.cursor, false, big);
+            doc.anchor = position::next_grapheme_boundary(doc.text.slice(..), start);
+            doc.cursor = prev_word_start(doc, doc.anchor, big);
+        }
+    }
+    doc.goal_col = None;
+}
+
+fn word_end_motion(editor: &mut Editor, big: bool) {
+    let count = editor.take_count();
+    editor.keep_selection = true;
+    let extend = editor.extend;
+    let doc = editor.doc_mut();
+    for _ in 0..count {
+        if extend {
+            doc.cursor = word_end(doc, doc.cursor, big);
         } else {
             let head = selections::head(doc.text.slice(..), (doc.anchor, doc.cursor));
-            doc.anchor = step_off_edge(doc, head, true);
+            doc.anchor = step_off_edge(doc, head, true, big);
             // word_end looks from the next char; from anchor - 1 it can end
             // on the anchor itself, a one-letter word.
             let end = if doc.anchor == 0 {
-                word_end(doc, 0)
+                word_end(doc, 0, big)
             } else {
-                word_end(doc, doc.anchor - 1)
+                word_end(doc, doc.anchor - 1, big)
             };
             doc.cursor = (end + 1).min(doc.text.len_chars());
         }
@@ -619,6 +666,50 @@ fn collapse_selection(editor: &mut Editor) {
     editor.collapse_to_heads();
 }
 
+fn select_all(editor: &mut Editor) {
+    editor.keep_selection = true;
+    let doc = editor.doc_mut();
+    doc.extra.clear();
+    doc.anchor = 0;
+    doc.cursor = doc.text.len_chars();
+    doc.goal_col = None;
+}
+
+/// `A-;`: the caret goes to the other end of every selection; what is
+/// selected doesn't change.
+fn flip_selections(editor: &mut Editor) {
+    editor.keep_selection = true;
+    editor.map_selections(|_, (a, c)| (c, a));
+}
+
+// ---- find a character on the line ------------------------------------------
+
+fn find_next_char(editor: &mut Editor) {
+    arm_find(editor, true, false, "f");
+}
+
+fn till_next_char(editor: &mut Editor) {
+    arm_find(editor, true, true, "t");
+}
+
+fn find_prev_char(editor: &mut Editor) {
+    arm_find(editor, false, false, "F");
+}
+
+fn till_prev_char(editor: &mut Editor) {
+    arm_find(editor, false, true, "T");
+}
+
+fn arm_find(editor: &mut Editor, forward: bool, till: bool, key: &str) {
+    let count = editor.take_count();
+    let find = crate::editor::edits::Find { forward, till };
+    await_char(editor, CharWait::Find(find, count), &format!("{key}…"));
+}
+
+fn repeat_find(editor: &mut Editor) {
+    editor.repeat_find();
+}
+
 // ---- multiple cursors ------------------------------------------------------
 
 /// What stretches `C-v`'s rectangle rather than ending it: the commands that
@@ -634,6 +725,9 @@ pub const BLOCK_MOTIONS: &[&str] = &[
     "select_word_next",
     "select_word_prev",
     "select_word_end",
+    "select_long_word_next",
+    "select_long_word_prev",
+    "select_long_word_end",
     "goto_file_start",
     "goto_file_end",
     "goto_matching_bracket",
@@ -963,6 +1057,58 @@ fn search_prev(editor: &mut Editor) {
     search_step(editor, false);
 }
 
+/// `*`: the selection, or the word under the caret, becomes the search —
+/// literally, and a word only as a whole word — and the next match after it
+/// is selected. Then `n`/`N` walk them and `s ⏎` selects them all.
+fn search_selection(editor: &mut Editor) {
+    editor.keep_selection = true;
+    let doc = editor.doc();
+    let len = doc.text.len_chars();
+    let (a, c) = (doc.anchor.min(len), doc.cursor.min(len));
+    let (pattern, after) = if a != c {
+        let (s, e) = (a.min(c), a.max(c));
+        let text = doc.text.slice(s..e).to_string();
+        if text.contains('\n') {
+            editor.set_status("* searches for a selection on one line");
+            return;
+        }
+        (regex::escape(&text), e)
+    } else {
+        let word = |p: usize| p < len && position::classify(doc.text.char(p)) == CharClass::Word;
+        if !word(c) {
+            editor.set_status("no word under the cursor");
+            return;
+        }
+        let mut s = c;
+        while s > 0 && word(s - 1) {
+            s -= 1;
+        }
+        let mut e = c;
+        while word(e) {
+            e += 1;
+        }
+        let text = doc.text.slice(s..e).to_string();
+        (format!(r"\b{}\b", regex::escape(&text)), e)
+    };
+    let hit = {
+        let all = crate::search::matches(&doc.text, &pattern);
+        all.iter()
+            .copied()
+            .find(|&(p, _)| p >= after)
+            .or(all.first().copied())
+    };
+    editor.set_status(format!("/{pattern}"));
+    editor.last_search = pattern;
+    if let Some((p, e)) = hit {
+        editor.push_jump();
+        let doc = editor.doc_mut();
+        doc.extra.clear();
+        doc.anchor = p;
+        doc.cursor = e;
+        doc.goal_col = None;
+    }
+}
+
 fn search_step(editor: &mut Editor, forward: bool) {
     if editor.last_search.is_empty() {
         editor.set_status("no previous search");
@@ -1228,6 +1374,44 @@ fn copy_line(editor: &mut Editor) {
 
 // ponytail: one unnamed register; named registers when someone misses them.
 // A register ending in a newline came from a line selection and pastes linewise.
+// ---- rewriting selections in place -----------------------------------------
+
+fn replace_char(editor: &mut Editor) {
+    await_char(editor, CharWait::Replace, "replace with…");
+}
+
+fn switch_case(editor: &mut Editor) {
+    editor.rewrite_selections(|s| {
+        s.chars()
+            .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+                if c.is_lowercase() {
+                    Box::new(c.to_uppercase())
+                } else if c.is_uppercase() {
+                    Box::new(c.to_lowercase())
+                } else {
+                    Box::new(std::iter::once(c))
+                }
+            })
+            .collect()
+    });
+}
+
+fn lowercase(editor: &mut Editor) {
+    editor.rewrite_selections(str::to_lowercase);
+}
+
+fn uppercase(editor: &mut Editor) {
+    editor.rewrite_selections(str::to_uppercase);
+}
+
+fn indent(editor: &mut Editor) {
+    editor.shift_lines(true);
+}
+
+fn dedent(editor: &mut Editor) {
+    editor.shift_lines(false);
+}
+
 fn paste_after(editor: &mut Editor) {
     paste(editor, true);
 }
@@ -1308,42 +1492,51 @@ fn last_grapheme_start(text: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn next_word_start(doc: &Document, mut pos: usize) -> usize {
+/// The class of the char at `pos` — with `big`, punctuation counts as word,
+/// so only whitespace separates.
+fn class_at(doc: &Document, pos: usize, big: bool) -> CharClass {
+    match position::classify(doc.text.char(pos)) {
+        CharClass::Punctuation if big => CharClass::Word,
+        class => class,
+    }
+}
+
+fn next_word_start(doc: &Document, mut pos: usize, big: bool) -> usize {
     let len = doc.text.len_chars();
     if pos >= len {
         return len;
     }
-    let class = position::classify(doc.text.char(pos));
+    let class = class_at(doc, pos, big);
     if class != CharClass::Whitespace {
-        while pos < len && position::classify(doc.text.char(pos)) == class {
+        while pos < len && class_at(doc, pos, big) == class {
             pos += 1;
         }
     }
-    while pos < len && position::classify(doc.text.char(pos)) == CharClass::Whitespace {
+    while pos < len && class_at(doc, pos, big) == CharClass::Whitespace {
         pos += 1;
     }
     pos
 }
 
-fn prev_word_start(doc: &Document, mut pos: usize) -> usize {
+fn prev_word_start(doc: &Document, mut pos: usize, big: bool) -> usize {
     if pos == 0 {
         return 0;
     }
     pos -= 1;
-    while pos > 0 && position::classify(doc.text.char(pos)) == CharClass::Whitespace {
+    while pos > 0 && class_at(doc, pos, big) == CharClass::Whitespace {
         pos -= 1;
     }
-    let class = position::classify(doc.text.char(pos));
+    let class = class_at(doc, pos, big);
     if class == CharClass::Whitespace {
         return pos;
     }
-    while pos > 0 && position::classify(doc.text.char(pos - 1)) == class {
+    while pos > 0 && class_at(doc, pos - 1, big) == class {
         pos -= 1;
     }
     pos
 }
 
-fn word_end(doc: &Document, mut pos: usize) -> usize {
+fn word_end(doc: &Document, mut pos: usize, big: bool) -> usize {
     let len = doc.text.len_chars();
     if len == 0 {
         return 0;
@@ -1352,14 +1545,14 @@ fn word_end(doc: &Document, mut pos: usize) -> usize {
         return len - 1;
     }
     pos += 1;
-    while pos < len && position::classify(doc.text.char(pos)) == CharClass::Whitespace {
+    while pos < len && class_at(doc, pos, big) == CharClass::Whitespace {
         pos += 1;
     }
     if pos >= len {
         return len - 1;
     }
-    let class = position::classify(doc.text.char(pos));
-    while pos + 1 < len && position::classify(doc.text.char(pos + 1)) == class {
+    let class = class_at(doc, pos, big);
+    while pos + 1 < len && class_at(doc, pos + 1, big) == class {
         pos += 1;
     }
     pos
@@ -2835,22 +3028,26 @@ v10
         doc.text = ropey::Rope::from_str("foo.bar baz");
         assert_eq!(
             (
-                next_word_start(&doc, 0),
-                next_word_start(&doc, 3),
-                next_word_start(&doc, 4)
+                next_word_start(&doc, 0, false),
+                next_word_start(&doc, 3, false),
+                next_word_start(&doc, 4, false)
             ),
             (3, 4, 8)
         );
         assert_eq!(
             (
-                prev_word_start(&doc, 8),
-                prev_word_start(&doc, 4),
-                prev_word_start(&doc, 0)
+                prev_word_start(&doc, 8, false),
+                prev_word_start(&doc, 4, false),
+                prev_word_start(&doc, 0, false)
             ),
             (4, 3, 0)
         );
         assert_eq!(
-            (word_end(&doc, 0), word_end(&doc, 2), word_end(&doc, 10)),
+            (
+                word_end(&doc, 0, false),
+                word_end(&doc, 2, false),
+                word_end(&doc, 10, false)
+            ),
             (2, 3, 10)
         );
         // `e` on the last word of the buffer still takes its final character.
