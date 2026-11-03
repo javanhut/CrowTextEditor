@@ -1,4 +1,5 @@
-//! What the character after `mi`, `ma`, `md`, `mr`, `q`, `@`, `f`/`t` and `r` does.
+//! What the character after `mi`, `ma`, `md`, `mr`, `q`, `@`, `f`/`t`, `r`
+//! and insert mode's `C-r` does.
 
 use super::*;
 use crate::transaction::Transaction;
@@ -25,6 +26,7 @@ impl Editor {
                 self.replace_chars(c);
                 self.doc_mut().commit_undo_group();
             }
+            CharWait::InsertRegister => self.insert_register(c),
         }
         // The key naming the register runs outside the keymap, so it has to
         // say what it was itself. Without this, the macro's own last command

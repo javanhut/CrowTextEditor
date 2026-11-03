@@ -153,6 +153,9 @@ commands! {
     insert_tab => "insert a tab",
     delete_backward => "delete the character before the cursor",
     delete_forward => "delete the character under the cursor",
+    delete_word_backward => "delete the word before the cursor; at a line start, join the lines (insert C-w)",
+    delete_to_line_start => "delete back to the indent, then to the line start (insert C-u)",
+    insert_register => "insert the contents of a register — C-r then the register, \" for the unnamed one",
 
     format_buffer => "run the file's formatter over the buffer (:fmt)",
     dep_upgrade => "rewrite this line's dependency to its latest version (package manifests)",
@@ -315,6 +318,8 @@ pub static PER_CURSOR: &[&str] = &[
     "paste_before",
     "delete_backward",
     "delete_forward",
+    "delete_word_backward",
+    "delete_to_line_start",
     "increment",
     "decrement",
     // Where insert mode starts is each cursor's own business too.
@@ -2262,6 +2267,54 @@ fn delete_backward(editor: &mut Editor) {
         doc.cursor
     };
     doc.delete_range(from, to);
+}
+
+/// `C-w` in insert mode: back over whitespace, then one word — never past
+/// the line start, where it joins the line to the one above instead.
+fn delete_word_backward(editor: &mut Editor) {
+    let doc = editor.doc_mut();
+    if doc.placeholder && doc.anchor != doc.cursor {
+        doc.take_placeholder();
+        return;
+    }
+    if doc.cursor == 0 {
+        return;
+    }
+    let line_start = doc.line_start(doc.text.char_to_line(doc.cursor));
+    let from = if doc.cursor == line_start {
+        doc.cursor - 1
+    } else {
+        prev_word_start(doc, doc.cursor, false).max(line_start)
+    };
+    doc.delete_range(from, doc.cursor);
+}
+
+/// `C-u` in insert mode: back to where the indent ends, so what was typed on
+/// the line goes and the indent stays; from inside the indent, to the line
+/// start; at the line start, join the line to the one above.
+fn delete_to_line_start(editor: &mut Editor) {
+    let doc = editor.doc_mut();
+    if doc.cursor == 0 {
+        return;
+    }
+    let line = doc.text.char_to_line(doc.cursor);
+    let start = doc.line_start(line);
+    let text = doc.line(line);
+    let indent = (0..doc.line_len(line))
+        .take_while(|&i| matches!(text.char(i), ' ' | '\t'))
+        .count();
+    let from = if doc.cursor > start + indent {
+        start + indent
+    } else if doc.cursor > start {
+        start
+    } else {
+        doc.cursor - 1
+    };
+    doc.delete_range(from, doc.cursor);
+}
+
+fn insert_register(editor: &mut Editor) {
+    await_char(editor, CharWait::InsertRegister, "insert register…");
 }
 
 fn delete_forward(editor: &mut Editor) {

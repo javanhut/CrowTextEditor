@@ -68,6 +68,8 @@ pub enum CharWait {
     Find(edits::Find, usize),
     /// `r`: replace every selected character with the typed one.
     Replace,
+    /// `C-r` in insert mode: insert the named register's text.
+    InsertRegister,
 }
 
 /// Which selection operation the regex prompt is collecting a pattern for.
@@ -504,6 +506,9 @@ impl Default for Keymaps {
         insert.bind_str("C-s", "save");
         insert.bind_str("C-<space>", "complete");
         insert.bind_str("C-n", "complete");
+        insert.bind_str("C-w", "delete_word_backward");
+        insert.bind_str("C-u", "delete_to_line_start");
+        insert.bind_str("C-r", "insert_register");
 
         Keymaps { normal, insert }
     }

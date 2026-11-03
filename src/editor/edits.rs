@@ -451,6 +451,29 @@ impl Editor {
     }
 }
 
+impl Editor {
+    /// `C-r` then a register, in insert mode: its text goes in at every
+    /// cursor as a paste does — verbatim, no auto-indent or autoclose. `"`
+    /// is the unnamed register, the one `d`/`c`/`y` fill without a name.
+    pub(crate) fn insert_register(&mut self, name: char) {
+        let text = if name == '"' {
+            Some(self.register.clone())
+        } else {
+            self.registers.get(&name).cloned()
+        };
+        let Some(text) = text.filter(|t| !t.is_empty()) else {
+            self.set_status(format!("register {name} is empty"));
+            return;
+        };
+        // `.` and macros get the text, not `C-r a`: replaying the keys
+        // would insert whatever the register holds by then.
+        self.unrecord_last();
+        self.unrecord_last();
+        self.record_effect(Input::Paste(text.clone()));
+        self.handle_paste_inner(&text);
+    }
+}
+
 /// One level of indentation as this part of the file writes it: the
 /// `.editorconfig` style if there is one, else that of the nearest indented
 /// line, else spaces.
@@ -703,6 +726,59 @@ mod tests {
         let mut editor = editor_with("a\nb\nc");
         press(&mut editor, "j C A-<up>");
         assert_eq!(text(&editor), "b\nc\na");
+    }
+
+    #[test]
+    fn insert_c_w_deletes_a_word_and_joins_at_the_line_start() {
+        let mut editor = editor_with("x\nfoo.bar  baz");
+        press(&mut editor, "j A C-w");
+        assert_eq!(text(&editor), "x\nfoo.bar  ");
+        press(&mut editor, "C-w");
+        assert_eq!(text(&editor), "x\nfoo.");
+        press(&mut editor, "C-w C-w");
+        assert_eq!(text(&editor), "x\n");
+        press(&mut editor, "C-w");
+        assert_eq!(text(&editor), "x", "joined with the line above");
+        press(&mut editor, "<esc> u");
+        assert_eq!(
+            text(&editor),
+            "x\nfoo.bar  baz",
+            "the insert is one undo step"
+        );
+
+        let mut editor = editor_with("a foo\nb bar");
+        press(&mut editor, "C A C-w");
+        assert_eq!(text(&editor), "a \nb ", "at every cursor");
+    }
+
+    #[test]
+    fn insert_c_u_deletes_to_the_indent_then_the_line_start() {
+        let mut editor = editor_with("a\n    foo bar");
+        press(&mut editor, "j A C-u");
+        assert_eq!(text(&editor), "a\n    ");
+        press(&mut editor, "C-u");
+        assert_eq!(text(&editor), "a\n");
+        press(&mut editor, "C-u");
+        assert_eq!(text(&editor), "a");
+    }
+
+    #[test]
+    fn insert_c_r_pastes_a_register_and_dot_repeats_the_text() {
+        let mut editor = editor_with("word");
+        press(&mut editor, "w \" a y");
+        press(&mut editor, "A C-r a");
+        assert_eq!(text(&editor), "wordword");
+        assert_eq!(editor.mode, crate::editor::Mode::Insert);
+        press(&mut editor, "C-r \"");
+        assert!(
+            editor.status.contains("empty"),
+            "nothing copied unnamed yet"
+        );
+        press(&mut editor, "<esc>");
+        // The register changing doesn't change what `.` inserts.
+        editor.registers.insert('a', "zzz".into());
+        press(&mut editor, ".");
+        assert_eq!(text(&editor), "wordwordword");
     }
 
     #[test]
