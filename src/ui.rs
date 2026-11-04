@@ -514,7 +514,7 @@ fn render_window(
                 let mut w = 0;
                 for (color, part) in parts {
                     let mut text = String::new();
-                    for ch in part.chars() {
+                    for ch in part.chars().map(flat) {
                         let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
                         if w + cw > avail {
                             break;
@@ -1806,7 +1806,19 @@ fn render_command_line(editor: &Editor, out: &mut impl Write) -> std::io::Result
             }
         }
     }
-    let content: String = content.chars().take(width).collect();
+    // This is the terminal's last row: anything that runs past its edge, or
+    // a newline in it, scrolls the whole screen and leaves the cursor drawn
+    // rows away from its text. So cut by columns, not chars, and flatten.
+    let mut used = 0;
+    let content: String = content
+        .chars()
+        .map(flat)
+        .take_while(|&c| {
+            used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            used <= width
+        })
+        .collect();
+    let pad = width.saturating_sub(display_width(&content));
     let theme = crate::theme::current();
 
     queue!(
@@ -1815,9 +1827,21 @@ fn render_command_line(editor: &Editor, out: &mut impl Write) -> std::io::Result
         ResetColor,
         SetBackgroundColor(theme.bg.unwrap_or(Color::Reset)),
         SetForegroundColor(theme.fg.unwrap_or(Color::Reset)),
-        Print(format!("{content:<width$}")),
+        Print(content),
+        Print(" ".repeat(pad)),
         ResetColor
     )
+}
+
+/// Server text drawn on one row. A newline or tab in it moves the terminal's
+/// own cursor mid-frame — rust-analyzer's "consider importing" notes end in
+/// `\n\n` — so it goes in as a space.
+fn flat(c: char) -> char {
+    if c.is_control() {
+        ' '
+    } else {
+        c
+    }
 }
 
 /// Nerd Font glyph for a tree row. Needs a Nerd Font in the terminal
@@ -2059,6 +2083,36 @@ mod tests {
             !String::from_utf8_lossy(&out).contains('│'),
             "no indent, no guide"
         );
+    }
+
+    /// What rust-analyzer really sends for a missing import. Its newlines,
+    /// printed raw on the last row, scrolled the screen out from under the
+    /// cursor whenever the cursor sat on that line.
+    #[test]
+    fn a_diagnostic_with_newlines_never_reaches_the_terminal_raw() {
+        let file = std::env::temp_dir().join(format!("crow-diag-nl-{}.rs", std::process::id()));
+        std::fs::write(&file, "let m: HashMap<i32, i32>;\n").unwrap();
+        let mut editor = crate::editor::tests::editor_with("let m: HashMap<i32, i32>;\n");
+        editor.doc_mut().path = Some(file.clone());
+        editor.diagnostics.insert(
+            file.canonicalize().unwrap(),
+            vec![crate::lsp::Diagnostic {
+                line: 0,
+                col: 7,
+                severity: 1,
+                message: "cannot find type `HashMap` in this scope".into(),
+                raw: serde_json::json!({"relatedInformation": [{"message":
+                    "consider importing this struct: `use std::collections::HashMap;\n\n`"}]}),
+            }],
+        );
+        // Wide enough that the note fits on the bottom row and the inline text.
+        editor.size = (200, 24);
+        let mut out = Vec::new();
+        render(&editor, &mut out).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let frame = String::from_utf8_lossy(&out);
+        assert!(frame.contains("use std::collections::HashMap;"));
+        assert!(!frame.contains('\n'), "a raw newline scrolls the terminal");
     }
 
     fn plain(line: RopeSlice, view_col: usize, width: usize) -> String {
