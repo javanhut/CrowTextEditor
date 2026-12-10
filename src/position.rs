@@ -249,6 +249,15 @@ pub fn grapheme_ceil(slice: RopeSlice, char_idx: usize) -> usize {
 /// parenthesised expression doesn't disturb a `{` scan. No string/comment
 /// awareness: a bracket in a string literal counts like any other.
 pub fn matching_bracket(text: RopeSlice, pos: usize) -> Option<usize> {
+    matching_bracket_within(text, pos, usize::MAX)
+}
+
+/// How far the per-frame bracket glow looks: well past a screenful, and a
+/// constant cost per frame however big the file is.
+pub const SCREEN_SCAN: usize = 50_000;
+
+/// `matching_bracket`, giving up after scanning `limit` chars.
+pub fn matching_bracket_within(text: RopeSlice, pos: usize, limit: usize) -> Option<usize> {
     if pos >= text.len_chars() {
         return None;
     }
@@ -263,7 +272,7 @@ pub fn matching_bracket(text: RopeSlice, pos: usize) -> Option<usize> {
     };
     let mut depth = 0usize;
     if forward {
-        for (i, c) in text.chars_at(pos).enumerate() {
+        for (i, c) in text.chars_at(pos).take(limit).enumerate() {
             if c == open {
                 depth += 1;
             } else if c == close {
@@ -274,8 +283,11 @@ pub fn matching_bracket(text: RopeSlice, pos: usize) -> Option<usize> {
             }
         }
     } else {
-        for i in (0..=pos).rev() {
-            let c = text.char(i);
+        // Walk the iterator backwards: `text.char(i)` per step is a tree
+        // lookup each, which on a 5 MB file cost 200 ms a frame.
+        let mut chars = text.chars_at(pos + 1);
+        for i in (pos.saturating_sub(limit.saturating_sub(1))..=pos).rev() {
+            let c = chars.prev()?;
             if c == close {
                 depth += 1;
             } else if c == open {
@@ -492,5 +504,15 @@ mod tests {
         assert_eq!(matching_bracket(s, 0), None);
         let rope = Rope::from_str("a)");
         assert_eq!(matching_bracket(rope.slice(..), 1), None);
+    }
+
+    #[test]
+    fn the_bracket_scan_gives_up_at_its_limit() {
+        let rope = Rope::from_str("(abc)");
+        let s = rope.slice(..);
+        assert_eq!(matching_bracket_within(s, 0, 5), Some(4));
+        assert_eq!(matching_bracket_within(s, 0, 4), None);
+        assert_eq!(matching_bracket_within(s, 4, 5), Some(0));
+        assert_eq!(matching_bracket_within(s, 4, 4), None);
     }
 }

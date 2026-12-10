@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::edits::Span;
@@ -43,6 +45,16 @@ impl ShellMode {
 /// the first line it complained with. Output's `\r\n` become `\n`, as the
 /// buffer holds them.
 pub fn run(cmd: &str, input: Option<&str>) -> Result<String, String> {
+    run_within(cmd, input, TIMEOUT)
+}
+
+/// `run`, giving the command and everything it started `timeout` to finish.
+///
+/// The deadline covers reading the output too, not just waiting for `sh`: a
+/// job it left running in the background (`cmd &`) holds the output pipe
+/// open after `sh` has exited, and reading to its end would wait on that job
+/// for as long as it lives, with the editor frozen.
+fn run_within(cmd: &str, input: Option<&str>, timeout: Duration) -> Result<String, String> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -53,8 +65,20 @@ pub fn run(cmd: &str, input: Option<&str>) -> Result<String, String> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Its own process group, so stopping it stops what it started too.
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("sh: {e}"))?;
+    let group = child.id() as libc::pid_t;
+    // Everything in the group. The group outlives `sh` while anything it
+    // started is still running, which is exactly when this is needed.
+    let stop = |child: &mut std::process::Child| {
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        let _ = child.wait();
+    };
+    let stopped = |what: &str| format!("{cmd}: {what} after {:?}, stopped", timeout);
     // Writing and reading on their own threads: a command that fills its
     // output pipe before it has read all its input would otherwise wait on
     // us while we wait on it.
@@ -64,14 +88,18 @@ pub fn run(cmd: &str, input: Option<&str>) -> Result<String, String> {
             let _ = stdin.write_all(input.as_bytes());
         });
     }
+    // Each pipe is read to its end on a thread that hands the bytes over a
+    // channel, so the wait for them can give up at the deadline.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut buf);
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     };
     let stdout = drain(
         child
@@ -85,25 +113,26 @@ pub fn run(cmd: &str, input: Option<&str>) -> Result<String, String> {
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{cmd}: still running after {}s, stopped",
-                    TIMEOUT.as_secs()
-                ));
+                stop(&mut child);
+                return Err(stopped("still running"));
             }
             Err(e) => return Err(format!("{cmd}: {e}")),
         }
     };
-    let out = stdout.join().unwrap_or_default();
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let Ok(out) = stdout.recv_timeout(left()) else {
+        stop(&mut child);
+        return Err(stopped("a background job kept its output open"));
+    };
     if !status.success() {
-        let err = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
+        let err = stderr.recv_timeout(left()).unwrap_or_default();
+        let err = String::from_utf8_lossy(&err);
         let first = err
             .lines()
             .find(|l| !l.trim().is_empty())
@@ -205,9 +234,10 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{fit, run_within};
     use crate::editor::tests::{editor_with, press};
     use crate::keymap::Key;
+    use std::time::{Duration, Instant};
 
     /// Type `line` at the prompt that is open and press Enter.
     fn submit(editor: &mut crate::editor::Editor, line: &str) {
@@ -282,5 +312,44 @@ mod tests {
         press(&mut editor, "w A-!");
         submit(&mut editor, "printf '[]'");
         assert_eq!(text(&editor), "a []b");
+    }
+
+    /// `sh` exits at once, but the job it put in the background holds the
+    /// output pipe open. The editor must not wait on that job, and stopping
+    /// the command must stop the job too.
+    #[test]
+    fn a_background_job_holding_the_output_cannot_hang_the_editor() {
+        let pidfile = std::env::temp_dir().join(format!("crow-shell-bg-{}", std::process::id()));
+        let cmd = format!("sleep 30 & echo $! > '{}'; echo started", pidfile.display());
+        let started = Instant::now();
+        let result = run_within(&cmd, None, Duration::from_millis(500));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "returned at the deadline"
+        );
+        assert!(result.is_err(), "{result:?}");
+
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        // Killed with its group. The orphan is reaped by init, not by us:
+        // give that a moment before calling it still alive.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let probe = unsafe { libc::kill(pid, 0) };
+            probe != 0
+        });
+        assert!(gone, "the background sleep was left running");
+    }
+
+    #[test]
+    fn a_command_that_outlives_the_timeout_is_stopped() {
+        let started = Instant::now();
+        let result = run_within("sleep 30", None, Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(result.unwrap_err().contains("still running"));
     }
 }

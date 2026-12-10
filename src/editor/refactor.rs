@@ -166,7 +166,7 @@ impl Editor {
         }
         let doc = &mut self.documents[me];
         doc.refactor = Some((root, entries));
-        doc.modified = false;
+        doc.mark_clean();
         let mut msg = format!(
             "{changed} line{} written back",
             if changed == 1 { "" } else { "s" }

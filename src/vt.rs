@@ -525,6 +525,10 @@ impl Screen {
         if width == 0 {
             return; // combining marks and zero-width joiners: not cells
         }
+        if width == 2 && self.cols < 2 {
+            // A one-column screen has no room for both halves.
+            return self.print('\u{FFFD}');
+        }
         if self.pending_wrap {
             self.pending_wrap = false;
             self.col = 0;
@@ -698,7 +702,9 @@ impl Screen {
         let text = String::from_utf8_lossy(&self.osc).into_owned();
         let (num, rest) = text.split_once(';').unwrap_or((text.as_str(), ""));
         if matches!(num, "0" | "2") {
-            self.title = rest.to_string();
+            // The title is drawn on our status line, straight to the host
+            // terminal: a newline or shift-out in it would wreck that screen.
+            self.title = rest.chars().filter(|c| !c.is_control()).collect();
         }
     }
 
@@ -1216,5 +1222,18 @@ mod tests {
     fn reverse_index_and_scroll_down() {
         let s = screen(4, 3, "a\r\nb\r\nc\x1b[H\x1bMx");
         assert_eq!(s.text_rows(), ["x", "a", "b"]);
+    }
+
+    #[test]
+    fn a_wide_char_on_a_one_column_screen_is_replaced() {
+        let s = screen(1, 2, "漢");
+        assert_eq!(s.text_rows()[0], "\u{FFFD}");
+    }
+
+    /// The title is drawn raw on the host terminal's status line.
+    #[test]
+    fn control_bytes_never_reach_the_title() {
+        let s = screen(10, 2, "\x1b]0;a\x0eb\nc\x07");
+        assert_eq!(s.title, "abc");
     }
 }

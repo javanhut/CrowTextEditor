@@ -60,9 +60,10 @@ run = ["cargo test"]
 desc = "Cargo check"
 run = ["cargo check"]
 
+# Installs into ~/.local/bin: no root needed, and a root build leaves a
+# root-owned target/ that breaks every later cargo command.
 [commands.install]
 desc = "Installs crow"
-escalate = true
 dep = ["permission"]
 run = ["./scripts/install.sh"]
 post = ["font"]
@@ -76,6 +77,5 @@ run.linux = ["echo 'Tip: tree icons need a Nerd Font (e.g. JetBrains Mono Nerd F
 
 [commands.uninstall]
 desc = "Uninstalls crow"
-escalate = true
 dep = ["permission"]
 run = ["./scripts/uninstall.sh"]

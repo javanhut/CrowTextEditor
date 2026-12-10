@@ -319,196 +319,196 @@ impl Default for Keymaps {
         let mut normal = KeyTrie::new();
 
         // motion
-        normal.bind_str("h", "move_left");
-        normal.bind_str("<left>", "move_left");
-        normal.bind_str("l", "move_right");
-        normal.bind_str("<right>", "move_right");
-        normal.bind_str("k", "move_up");
-        normal.bind_str("<up>", "move_up");
-        normal.bind_str("j", "move_down");
-        normal.bind_str("<down>", "move_down");
-        normal.bind_str("0", "move_line_start");
-        normal.bind_str("<home>", "move_line_start");
-        normal.bind_str("^", "move_line_first_nonblank");
-        normal.bind_str("$", "move_line_end");
-        normal.bind_str("<end>", "move_line_end");
-        normal.bind_str("w", "select_word_next");
-        normal.bind_str("b", "select_word_prev");
-        normal.bind_str("e", "select_word_end");
-        normal.bind_str("W", "select_long_word_next");
-        normal.bind_str("B", "select_long_word_prev");
-        normal.bind_str("E", "select_long_word_end");
-        normal.bind_str("f", "find_next_char");
-        normal.bind_str("t", "till_next_char");
-        normal.bind_str("F", "find_prev_char");
-        normal.bind_str("T", "till_prev_char");
-        normal.bind_str("A-.", "repeat_find");
-        normal.bind_str("gg", "goto_file_start");
-        normal.bind_str("G", "goto_file_end");
-        normal.bind_str("%", "goto_matching_bracket");
-        normal.bind_str("C-d", "half_page_down");
-        normal.bind_str("C-u", "half_page_up");
-        normal.bind_str("C-f", "page_down");
-        normal.bind_str("C-b", "page_up");
-        normal.bind_str("<pagedown>", "page_down");
-        normal.bind_str("<pageup>", "page_up");
+        normal.bind_default("h", "move_left");
+        normal.bind_default("<left>", "move_left");
+        normal.bind_default("l", "move_right");
+        normal.bind_default("<right>", "move_right");
+        normal.bind_default("k", "move_up");
+        normal.bind_default("<up>", "move_up");
+        normal.bind_default("j", "move_down");
+        normal.bind_default("<down>", "move_down");
+        normal.bind_default("0", "move_line_start");
+        normal.bind_default("<home>", "move_line_start");
+        normal.bind_default("^", "move_line_first_nonblank");
+        normal.bind_default("$", "move_line_end");
+        normal.bind_default("<end>", "move_line_end");
+        normal.bind_default("w", "select_word_next");
+        normal.bind_default("b", "select_word_prev");
+        normal.bind_default("e", "select_word_end");
+        normal.bind_default("W", "select_long_word_next");
+        normal.bind_default("B", "select_long_word_prev");
+        normal.bind_default("E", "select_long_word_end");
+        normal.bind_default("f", "find_next_char");
+        normal.bind_default("t", "till_next_char");
+        normal.bind_default("F", "find_prev_char");
+        normal.bind_default("T", "till_prev_char");
+        normal.bind_default("A-.", "repeat_find");
+        normal.bind_default("gg", "goto_file_start");
+        normal.bind_default("G", "goto_file_end");
+        normal.bind_default("%", "goto_matching_bracket");
+        normal.bind_default("C-d", "half_page_down");
+        normal.bind_default("C-u", "half_page_up");
+        normal.bind_default("C-f", "page_down");
+        normal.bind_default("C-b", "page_up");
+        normal.bind_default("<pagedown>", "page_down");
+        normal.bind_default("<pageup>", "page_up");
 
         // entering insert mode
-        normal.bind_str("i", "insert_mode");
-        normal.bind_str("I", "insert_at_line_start");
-        normal.bind_str("a", "append");
-        normal.bind_str("A", "append_at_line_end");
-        normal.bind_str("o", "open_below");
-        normal.bind_str("O", "open_above");
+        normal.bind_default("i", "insert_mode");
+        normal.bind_default("I", "insert_at_line_start");
+        normal.bind_default("a", "append");
+        normal.bind_default("A", "append_at_line_end");
+        normal.bind_default("o", "open_below");
+        normal.bind_default("O", "open_above");
 
         // selection and edits
-        normal.bind_str("V", "visual_line");
-        normal.bind_str("v", "extend_mode");
-        normal.bind_str("C-v", "block_mode");
-        normal.bind_str("A-o", "expand_selection");
-        normal.bind_str(";", "collapse_selection");
-        normal.bind_str("C", "add_cursor_below");
-        normal.bind_str("A-C", "add_cursor_above");
-        normal.bind_str(",", "remove_extra_cursors");
-        normal.bind_str("/", "search");
-        normal.bind_str("s", "select_matches");
-        normal.bind_str("n", "search_next");
-        normal.bind_str("N", "search_prev");
+        normal.bind_default("V", "visual_line");
+        normal.bind_default("v", "extend_mode");
+        normal.bind_default("C-v", "block_mode");
+        normal.bind_default("A-o", "expand_selection");
+        normal.bind_default(";", "collapse_selection");
+        normal.bind_default("C", "add_cursor_below");
+        normal.bind_default("A-C", "add_cursor_above");
+        normal.bind_default(",", "remove_extra_cursors");
+        normal.bind_default("/", "search");
+        normal.bind_default("s", "select_matches");
+        normal.bind_default("n", "search_next");
+        normal.bind_default("N", "search_prev");
         // d/x cut, c copies; doubled (dd, xx, cc) they act on the whole line.
-        normal.bind_str("d", "delete_selection");
-        normal.bind_str("x", "delete_selection");
-        normal.bind_str("<del>", "delete_selection");
-        normal.bind_str("c", "copy");
-        normal.bind_str("y", "copy");
-        normal.bind_str("S", "change_selection");
-        normal.bind_str("p", "paste_after");
-        normal.bind_str("P", "paste_before");
-        normal.bind_str("D", "delete_to_line_end");
-        normal.bind_str("J", "join_lines");
-        normal.bind_str("u", "undo");
-        normal.bind_str("C-r", "redo");
-        normal.bind_str(".", "repeat_last_change");
-        normal.bind_str("q", "macro_record");
-        normal.bind_str("@", "macro_play");
+        normal.bind_default("d", "delete_selection");
+        normal.bind_default("x", "delete_selection");
+        normal.bind_default("<del>", "delete_selection");
+        normal.bind_default("c", "copy");
+        normal.bind_default("y", "copy");
+        normal.bind_default("S", "change_selection");
+        normal.bind_default("p", "paste_after");
+        normal.bind_default("P", "paste_before");
+        normal.bind_default("D", "delete_to_line_end");
+        normal.bind_default("J", "join_lines");
+        normal.bind_default("u", "undo");
+        normal.bind_default("C-r", "redo");
+        normal.bind_default(".", "repeat_last_change");
+        normal.bind_default("q", "macro_record");
+        normal.bind_default("@", "macro_play");
 
         // text objects and surround
-        normal.bind_str("mi", "select_inside");
-        normal.bind_str("ma", "select_around");
-        normal.bind_str("md", "surround_delete");
-        normal.bind_str("mr", "surround_replace");
+        normal.bind_default("mi", "select_inside");
+        normal.bind_default("ma", "select_around");
+        normal.bind_default("md", "surround_delete");
+        normal.bind_default("mr", "surround_replace");
 
         // selections
-        normal.bind_str("A-s", "split_selection_lines");
-        normal.bind_str("A-S", "split_selection");
-        normal.bind_str("A-k", "keep_selections");
-        normal.bind_str("A-K", "remove_selections");
-        normal.bind_str("&", "align_selections");
-        normal.bind_str(")", "rotate_selections_forward");
-        normal.bind_str("(", "rotate_selections_backward");
-        normal.bind_str("_", "trim_selections");
-        normal.bind_str("A-;", "flip_selections");
-        normal.bind_str("ga", "select_all");
-        normal.bind_str("*", "search_selection");
+        normal.bind_default("A-s", "split_selection_lines");
+        normal.bind_default("A-S", "split_selection");
+        normal.bind_default("A-k", "keep_selections");
+        normal.bind_default("A-K", "remove_selections");
+        normal.bind_default("&", "align_selections");
+        normal.bind_default(")", "rotate_selections_forward");
+        normal.bind_default("(", "rotate_selections_backward");
+        normal.bind_default("_", "trim_selections");
+        normal.bind_default("A-;", "flip_selections");
+        normal.bind_default("ga", "select_all");
+        normal.bind_default("*", "search_selection");
 
         // rewriting the selections in place
-        normal.bind_str("r", "replace_char");
-        normal.bind_str("~", "switch_case");
-        normal.bind_str("`", "lowercase");
-        normal.bind_str("A-`", "uppercase");
-        normal.bind_str(">", "indent");
-        normal.bind_str("<", "dedent");
-        normal.bind_str("A-<down>", "move_lines_down");
-        normal.bind_str("A-<up>", "move_lines_up");
-        normal.bind_str("|", "shell_pipe");
-        normal.bind_str("!", "shell_insert_output");
-        normal.bind_str("A-!", "shell_append_output");
+        normal.bind_default("r", "replace_char");
+        normal.bind_default("~", "switch_case");
+        normal.bind_default("`", "lowercase");
+        normal.bind_default("A-`", "uppercase");
+        normal.bind_default(">", "indent");
+        normal.bind_default("<", "dedent");
+        normal.bind_default("A-<down>", "move_lines_down");
+        normal.bind_default("A-<up>", "move_lines_up");
+        normal.bind_default("|", "shell_pipe");
+        normal.bind_default("!", "shell_insert_output");
+        normal.bind_default("A-!", "shell_append_output");
 
         // jumps
-        normal.bind_str("C-o", "jump_back");
-        normal.bind_str("C-i", "jump_forward");
+        normal.bind_default("C-o", "jump_back");
+        normal.bind_default("C-i", "jump_forward");
         // Most terminals can't tell C-i from Tab.
-        normal.bind_str("<tab>", "jump_forward");
-        normal.bind_str("]d", "next_diagnostic");
-        normal.bind_str("[d", "prev_diagnostic");
-        normal.bind_str("]g", "next_change");
-        normal.bind_str("[g", "prev_change");
-        normal.bind_str("<space> h", "show_change");
+        normal.bind_default("<tab>", "jump_forward");
+        normal.bind_default("]d", "next_diagnostic");
+        normal.bind_default("[d", "prev_diagnostic");
+        normal.bind_default("]g", "next_change");
+        normal.bind_default("[g", "prev_change");
+        normal.bind_default("<space> h", "show_change");
 
         // windows, buffers, files, lifecycle
-        normal.bind_str("C-w v", "split_vertical");
-        normal.bind_str("C-w s", "split_horizontal");
-        normal.bind_str("C-w w", "next_window");
-        normal.bind_str("C-w q", "quit");
-        normal.bind_str("gn", "next_buffer");
-        normal.bind_str("gp", "prev_buffer");
-        normal.bind_str("gd", "goto_definition");
-        normal.bind_str("gr", "goto_references");
-        normal.bind_str("K", "hover");
-        normal.bind_str("<space> a", "code_action");
-        normal.bind_str("<space> R", "rename");
-        normal.bind_str("<space> s s", "document_symbols");
-        normal.bind_str("<space> S", "workspace_symbols");
-        normal.bind_str("<space> x", "diagnostics");
-        normal.bind_str("gl", "diagnostic_detail");
+        normal.bind_default("C-w v", "split_vertical");
+        normal.bind_default("C-w s", "split_horizontal");
+        normal.bind_default("C-w w", "next_window");
+        normal.bind_default("C-w q", "quit");
+        normal.bind_default("gn", "next_buffer");
+        normal.bind_default("gp", "prev_buffer");
+        normal.bind_default("gd", "goto_definition");
+        normal.bind_default("gr", "goto_references");
+        normal.bind_default("K", "hover");
+        normal.bind_default("<space> a", "code_action");
+        normal.bind_default("<space> R", "rename");
+        normal.bind_default("<space> s s", "document_symbols");
+        normal.bind_default("<space> S", "workspace_symbols");
+        normal.bind_default("<space> x", "diagnostics");
+        normal.bind_default("gl", "diagnostic_detail");
 
         // space leader: pickers
-        normal.bind_str("<space> c", "command_palette");
-        normal.bind_str("<space> f", "find_files");
-        normal.bind_str("<space> g", "grep_text");
-        normal.bind_str("<space> r", "recent_files");
-        normal.bind_str("<space> b", "buffers");
-        normal.bind_str("<space> e", "tree_toggle");
-        normal.bind_str("C-t", "tree_toggle");
-        normal.bind_str("C-h", "focus_left");
-        normal.bind_str("C-<left>", "focus_left");
-        normal.bind_str("C-<bs>", "focus_left"); // terminals that send C-h as ^H
-        normal.bind_str("C-l", "focus_right");
-        normal.bind_str("C-<right>", "focus_right");
+        normal.bind_default("<space> c", "command_palette");
+        normal.bind_default("<space> f", "find_files");
+        normal.bind_default("<space> g", "grep_text");
+        normal.bind_default("<space> r", "recent_files");
+        normal.bind_default("<space> b", "buffers");
+        normal.bind_default("<space> e", "tree_toggle");
+        normal.bind_default("C-t", "tree_toggle");
+        normal.bind_default("C-h", "focus_left");
+        normal.bind_default("C-<left>", "focus_left");
+        normal.bind_default("C-<bs>", "focus_left"); // terminals that send C-h as ^H
+        normal.bind_default("C-l", "focus_right");
+        normal.bind_default("C-<right>", "focus_right");
         // j/k deliberately flipped from vim: C-j up, C-k down.
-        normal.bind_str("C-j", "focus_up");
-        normal.bind_str("C-<down>", "focus_down");
-        normal.bind_str("C-k", "focus_down");
-        normal.bind_str("C-<up>", "focus_up");
-        normal.bind_str("C-w h", "focus_left");
-        normal.bind_str("C-w j", "focus_up");
-        normal.bind_str("C-w k", "focus_down");
-        normal.bind_str("C-w l", "focus_right");
-        normal.bind_str("<space> d", "file_explorer");
-        normal.bind_str("<space> t", "terminal");
-        normal.bind_str("<space> T", "theme_picker");
-        normal.bind_str("<space> m", "markdown_preview");
-        normal.bind_str("gc", "toggle_comment");
-        normal.bind_str("C-a", "increment");
-        normal.bind_str("C-x", "decrement");
-        normal.bind_str("za", "toggle_fold");
-        normal.bind_str("zR", "unfold_all");
-        normal.bind_str("ms", "surround");
-        normal.bind_str("<space> s v", "split_vertical");
-        normal.bind_str("<space> s h", "split_horizontal");
-        normal.bind_str("<space> w", "save");
-        normal.bind_str("<space> q", "quit");
-        normal.bind_str("C-s", "save");
-        normal.bind_str(":", "command_mode");
-        normal.bind_str("<esc>", "normal_mode");
+        normal.bind_default("C-j", "focus_up");
+        normal.bind_default("C-<down>", "focus_down");
+        normal.bind_default("C-k", "focus_down");
+        normal.bind_default("C-<up>", "focus_up");
+        normal.bind_default("C-w h", "focus_left");
+        normal.bind_default("C-w j", "focus_up");
+        normal.bind_default("C-w k", "focus_down");
+        normal.bind_default("C-w l", "focus_right");
+        normal.bind_default("<space> d", "file_explorer");
+        normal.bind_default("<space> t", "terminal");
+        normal.bind_default("<space> T", "theme_picker");
+        normal.bind_default("<space> m", "markdown_preview");
+        normal.bind_default("gc", "toggle_comment");
+        normal.bind_default("C-a", "increment");
+        normal.bind_default("C-x", "decrement");
+        normal.bind_default("za", "toggle_fold");
+        normal.bind_default("zR", "unfold_all");
+        normal.bind_default("ms", "surround");
+        normal.bind_default("<space> s v", "split_vertical");
+        normal.bind_default("<space> s h", "split_horizontal");
+        normal.bind_default("<space> w", "save");
+        normal.bind_default("<space> q", "quit");
+        normal.bind_default("C-s", "save");
+        normal.bind_default(":", "command_mode");
+        normal.bind_default("<esc>", "normal_mode");
 
         let mut insert = KeyTrie::new();
-        insert.bind_str("<esc>", "normal_mode");
-        insert.bind_str("<enter>", "insert_newline");
-        insert.bind_str("<tab>", "insert_tab");
-        insert.bind_str("<bs>", "delete_backward");
-        insert.bind_str("<del>", "delete_forward");
-        insert.bind_str("<left>", "move_left");
-        insert.bind_str("<right>", "move_right");
-        insert.bind_str("<up>", "move_up");
-        insert.bind_str("<down>", "move_down");
-        insert.bind_str("<home>", "move_line_start");
-        insert.bind_str("<end>", "move_line_end");
-        insert.bind_str("C-s", "save");
-        insert.bind_str("C-<space>", "complete");
-        insert.bind_str("C-n", "complete");
-        insert.bind_str("C-w", "delete_word_backward");
-        insert.bind_str("C-u", "delete_to_line_start");
-        insert.bind_str("C-r", "insert_register");
+        insert.bind_default("<esc>", "normal_mode");
+        insert.bind_default("<enter>", "insert_newline");
+        insert.bind_default("<tab>", "insert_tab");
+        insert.bind_default("<bs>", "delete_backward");
+        insert.bind_default("<del>", "delete_forward");
+        insert.bind_default("<left>", "move_left");
+        insert.bind_default("<right>", "move_right");
+        insert.bind_default("<up>", "move_up");
+        insert.bind_default("<down>", "move_down");
+        insert.bind_default("<home>", "move_line_start");
+        insert.bind_default("<end>", "move_line_end");
+        insert.bind_default("C-s", "save");
+        insert.bind_default("C-<space>", "complete");
+        insert.bind_default("C-n", "complete");
+        insert.bind_default("C-w", "delete_word_backward");
+        insert.bind_default("C-u", "delete_to_line_start");
+        insert.bind_default("C-r", "insert_register");
 
         Keymaps { normal, insert }
     }
@@ -521,6 +521,9 @@ impl Default for Keymaps {
 /// maps — that's what makes deleting a line from `[keys.normal]` and
 /// reloading restore the default binding instead of leaving your override in
 /// place.
+/// The largest count a key prefix can build: bigger than any real repeat.
+pub(crate) const MAX_COUNT: usize = 100_000;
+
 fn keymaps_from(config: &crate::config::Config) -> (Keymaps, Vec<String>) {
     let mut keymaps = Keymaps::default();
     let mut bad_binds = Vec::new();
@@ -529,10 +532,8 @@ fn keymaps_from(config: &crate::config::Config) -> (Keymaps, Vec<String>) {
         (&config.keys_insert, &mut keymaps.insert),
     ] {
         for (seq, command) in mode_keys {
-            if commands::find(command).is_some() {
-                trie.bind_str(seq, command);
-            } else {
-                bad_binds.push(command.clone());
+            if !trie.bind_str(seq, command) {
+                bad_binds.push(format!("{seq:?} = {command:?}"));
             }
         }
     }
@@ -749,7 +750,7 @@ impl Editor {
         let status = if bad_binds.is_empty() {
             String::new()
         } else {
-            format!("crow.toml: unknown command(s): {}", bad_binds.join(", "))
+            format!("crow.toml: bad binding(s): {}", bad_binds.join(", "))
         };
 
         Ok(Editor {
@@ -1424,7 +1425,10 @@ impl Editor {
             if let KeyCode::Char(c) = key.code {
                 if c.is_ascii_digit() && !(c == '0' && self.count.is_none()) {
                     let digit = c.to_digit(10).unwrap() as usize;
-                    self.count = Some(self.count.unwrap_or(0).saturating_mul(10) + digit);
+                    // Clamped here, once, so no repeat loop or `str::repeat`
+                    // downstream ever sees a count that overflows or allocates
+                    // gigabytes.
+                    self.count = Some((self.count.unwrap_or(0) * 10 + digit).min(MAX_COUNT));
                     return;
                 }
             }
@@ -1942,9 +1946,10 @@ impl Editor {
             "wq" | "x" | "wq!" | "x!" => {
                 commands::save_with(self, cmd.ends_with('!'));
                 // A refused write leaves `modified` set, so a stale-file :wq
-                // keeps you in the editor instead of dropping your edits.
+                // keeps you in the editor instead of dropping your edits. Other
+                // buffers with unsaved changes keep you here too.
                 if !self.doc().modified {
-                    self.should_quit = true;
+                    commands::quit_if_all_saved(self);
                 }
             }
             "e" | "edit" => match arg {
@@ -2187,7 +2192,7 @@ impl Editor {
             status.push_str(&format!("; unknown theme {:?}", config.theme));
         }
         if !bad_binds.is_empty() {
-            status.push_str(&format!("; unknown command(s): {}", bad_binds.join(", ")));
+            status.push_str(&format!("; bad binding(s): {}", bad_binds.join(", ")));
         }
         if lsps_restarted {
             status.push_str("; language servers restarting");
@@ -3047,6 +3052,31 @@ pub(crate) mod tests {
         assert_eq!(editor.doc().cursor_line(), 0);
         press(&mut editor, "C-w w");
         assert_eq!(editor.doc().cursor_line(), 2);
+    }
+
+    #[test]
+    fn quit_refuses_while_any_buffer_is_unsaved() {
+        let mut editor = editor_with("hello");
+        let mut scratch = Document::empty();
+        scratch.insert_at_cursor("work nobody saved");
+        editor.documents.push(scratch);
+        press(&mut editor, ":q <enter>");
+        assert!(
+            !editor.should_quit,
+            "the unsaved buffer isn't the current one"
+        );
+        assert!(editor.status.contains("unsaved"), "{}", editor.status);
+        press(&mut editor, ":wq <enter>");
+        assert!(!editor.should_quit, ":wq writes this buffer, not that one");
+        press(&mut editor, ":q! <enter>");
+        assert!(editor.should_quit);
+    }
+
+    #[test]
+    fn a_count_too_long_to_fit_is_clamped() {
+        let mut editor = editor_with("x");
+        press(&mut editor, "99999999999999999999");
+        assert_eq!(editor.count, Some(MAX_COUNT));
     }
 
     #[test]

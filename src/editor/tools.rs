@@ -180,6 +180,10 @@ impl Editor {
     /// Poll the registry fetches from the main loop, starting one for any
     /// open package manifest not yet fetched. True on new badges.
     pub fn deps_tick(&mut self) -> bool {
+        // Opt-in: a lookup sends every dependency name to a public registry.
+        if !crate::config::dep_versions() {
+            return false;
+        }
         let pending: Vec<(crate::deps::Kind, PathBuf, String)> = self
             .documents
             .iter()

@@ -194,9 +194,10 @@ fn run(editor: &mut Editor) -> std::io::Result<()> {
             break;
         }
 
-        // Recolor in the gaps between keystrokes, never in the middle of one:
-        // a reparse is a whole-file tree-sitter pass, and edits carry the old
-        // spans along so the frames before it are drawn correctly anyway.
+        // A from-scratch parse (a file just opened, or renamed onto a new
+        // language) waits for a gap in typing: it is a whole-file tree-sitter
+        // pass. Edits don't come through here; they reparse incrementally as
+        // they are applied (`Document::edit_syntax`).
         let reparse_due = editor.needs_reparse();
         if reparse_due && editor.idle_for(REPARSE_GAP) {
             editor.settle();

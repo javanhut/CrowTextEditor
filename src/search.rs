@@ -88,20 +88,22 @@ fn regex_matches(text: &Rope, re: &Regex) -> Vec<(usize, usize)> {
     // ponytail: flattens the rope per search; the regex-cursor crate searches
     // rope chunks directly when big files make this itch.
     let s = text.to_string();
-    let mut out = Vec::new();
-    let mut byte = 0usize;
-    let mut ch = 0usize;
-    for m in re.find_iter(&s) {
-        if m.start() == m.end() {
-            continue; // a zero-width match selects nothing
-        }
-        ch += s[byte..m.start()].chars().count();
-        let start = ch;
-        ch += s[m.start()..m.end()].chars().count();
-        byte = m.end();
-        out.push((start, ch));
-    }
-    out
+    let mut at = (0, 0);
+    re.find_iter(&s)
+        .filter(|m| m.start() < m.end()) // a zero-width match selects nothing
+        .map(|m| char_span(&s, &mut at, m))
+        .collect()
+}
+
+/// The char span of `m` in `s`. Matches arrive left to right, so counting
+/// resumes from the last one (`at` is the (byte, char) offset reached so far)
+/// instead of recounting from the start: one pass over `s` for all of them.
+fn char_span(s: &str, at: &mut (usize, usize), m: regex::Match) -> (usize, usize) {
+    at.1 += s[at.0..m.start()].chars().count();
+    let start = at.1;
+    at.1 += m.as_str().chars().count();
+    at.0 = m.end();
+    (start, at.1)
 }
 
 fn literal_matches(text: &Rope, pat: &[char]) -> Vec<(usize, usize)> {
@@ -154,6 +156,7 @@ pub fn substitutions(
     let found: Vec<(usize, usize, String)> = match Regex::new(&re) {
         Ok(re) => {
             let expanded = vim_replacement(repl);
+            let mut at = (0, 0);
             re.captures_iter(&scoped)
                 .filter_map(|caps| {
                     let m = caps.get(0)?;
@@ -165,11 +168,8 @@ pub fn substitutions(
                     if insensitive {
                         with = preserve_case(m.as_str(), with);
                     }
-                    Some((
-                        scoped[..m.start()].chars().count(),
-                        scoped[..m.end()].chars().count(),
-                        with,
-                    ))
+                    let (from, to) = char_span(&scoped, &mut at, m);
+                    Some((from, to, with))
                 })
                 .collect()
         }
@@ -361,5 +361,15 @@ mod tests {
     fn substitution_case_insensitive_flag() {
         let rope = Rope::from_str("Foo FOO");
         assert_eq!(substitutions(&rope, 0..7, "foo", "x", true, true).len(), 2);
+    }
+
+    #[test]
+    fn substitution_spans_are_in_chars_not_bytes() {
+        let rope = Rope::from_str("é,ü,x");
+        let spans: Vec<(usize, usize)> = substitutions(&rope, 0..5, ",", ";", true, false)
+            .into_iter()
+            .map(|(from, to, _)| (from, to))
+            .collect();
+        assert_eq!(spans, [(1, 2), (3, 4)]);
     }
 }

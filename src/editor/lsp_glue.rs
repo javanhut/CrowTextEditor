@@ -136,10 +136,11 @@ impl Editor {
                 }
                 lsp::Event::References(locs) => self.show_references(locs),
                 lsp::Event::ApplyEdit(edit) => {
-                    let n = self.apply_workspace_edit(&edit);
+                    let (n, refused) = self.apply_workspace_edit(&edit);
                     self.set_status(format!(
-                        "{n} file{} changed — review, then :wa writes them",
-                        if n == 1 { "" } else { "s" }
+                        "{n} file{} changed{} — review, then :wa writes them",
+                        if n == 1 { "" } else { "s" },
+                        super::lsp_features::refused_note(refused)
                     ));
                 }
                 lsp::Event::CodeActions(actions) => self.show_code_actions(actions),
@@ -591,10 +592,10 @@ impl Editor {
         self.last_key_at.elapsed() >= gap
     }
 
-    /// Recolor the stale buffers. A reparse is a whole-file tree-sitter pass —
-    /// tens of milliseconds on a big file — so the main loop holds this until
-    /// typing pauses, and draws the edits with the old spans slid through them
-    /// in the meantime.
+    /// Parse the buffers that have no usable tree yet (just opened, or given a
+    /// new path). A whole-file tree-sitter pass, tens of milliseconds on a big
+    /// file, so the main loop holds it until typing pauses. Ordinary edits
+    /// reparse incrementally as they are applied and never wait for this.
     pub fn settle(&mut self) {
         for doc in &mut self.documents {
             doc.settle_syntax();
@@ -605,7 +606,7 @@ impl Editor {
 /// The project a file belongs to: the nearest directory above it holding a
 /// project marker, else the launch directory. Servers index from here, so
 /// starting crow outside the project still finds its definitions.
-fn project_root(file: &Path) -> PathBuf {
+pub(super) fn project_root(file: &Path) -> PathBuf {
     const MARKERS: &[&str] = &[
         "Cargo.toml",
         "go.mod",

@@ -311,11 +311,12 @@ impl Editor {
     pub(crate) fn finish_code_action(&mut self, action: Value) {
         let mut did = false;
         if !action["edit"].is_null() {
-            let n = self.apply_workspace_edit(&action["edit"]);
+            let (n, refused) = self.apply_workspace_edit(&action["edit"]);
             self.set_status(format!(
-                "{} — {n} file{} changed",
+                "{} — {n} file{} changed{}",
                 title_of(&action),
-                plural(n)
+                plural(n),
+                refused_note(refused)
             ));
             did = true;
         }
@@ -340,8 +341,13 @@ impl Editor {
 
     /// Apply a WorkspaceEdit across files — opening the ones not open yet, as
     /// modified buffers for you to review and `:wa` — and return how many
-    /// files it touched. Each file's edit is one undo step.
-    pub fn apply_workspace_edit(&mut self, edit: &Value) -> usize {
+    /// files it touched and how many of its changes were refused. Each file's
+    /// edit is one undo step.
+    ///
+    /// Refused: text edits computed against a version of a buffer that has
+    /// been edited since (their offsets point into text that is gone), and
+    /// file deletions outside the current project.
+    pub fn apply_workspace_edit(&mut self, edit: &Value) -> (usize, usize) {
         let mut per_file: Vec<(PathBuf, Vec<Value>)> = Vec::new();
         if let Some(changes) = edit["changes"].as_object() {
             for (uri, edits) in changes {
@@ -351,7 +357,14 @@ impl Editor {
             }
         }
         let path_of = |v: &Value| v.as_str().and_then(lsp::path_from_uri);
+        let root = self
+            .doc()
+            .path
+            .as_deref()
+            .map(super::lsp_glue::project_root)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let mut touched = 0;
+        let mut refused = 0;
         for change in edit["documentChanges"].as_array().into_iter().flatten() {
             match change["kind"].as_str() {
                 Some("create") => {
@@ -377,17 +390,32 @@ impl Editor {
                     }
                 }
                 Some("delete") => {
-                    if let Some(path) = path_of(&change["uri"]) {
-                        let _ = if path.is_dir() {
-                            std::fs::remove_dir_all(&path)
-                        } else {
-                            std::fs::remove_file(&path)
-                        };
-                        touched += 1;
+                    let Some(path) = path_of(&change["uri"]) else {
+                        continue;
+                    };
+                    // Server-supplied path: resolve `..` and links before
+                    // checking where it really is.
+                    let Ok(path) = path.canonicalize() else {
+                        continue; // already gone
+                    };
+                    if !path.starts_with(&root) {
+                        refused += 1;
+                        continue;
                     }
+                    let recursive = change["options"]["recursive"].as_bool() == Some(true);
+                    let _ = match (path.is_dir(), recursive) {
+                        (true, true) => std::fs::remove_dir_all(&path),
+                        (true, false) => std::fs::remove_dir(&path),
+                        (false, _) => std::fs::remove_file(&path),
+                    };
+                    touched += 1;
                 }
                 _ => {
                     if let Some(path) = path_of(&change["textDocument"]["uri"]) {
+                        if self.edit_is_stale(&path, &change["textDocument"]["version"]) {
+                            refused += 1;
+                            continue;
+                        }
                         per_file.push((
                             path,
                             change["edits"].as_array().cloned().unwrap_or_default(),
@@ -416,7 +444,27 @@ impl Editor {
                 None => self.set_status(format!("can't open {}", path.display())),
             }
         }
-        touched
+        (touched, refused)
+    }
+
+    /// An edit stated against `version` of `path` no longer fits the buffer:
+    /// the server answered about text we have changed since (typing while a
+    /// rename was in flight). Unversioned edits, and files that aren't open,
+    /// can't be checked and pass.
+    fn edit_is_stale(&self, path: &Path, version: &Value) -> bool {
+        let Some(version) = version.as_i64() else {
+            return false;
+        };
+        let Some(doc) = self.open_buffer(path).map(|i| &self.documents[i]) else {
+            return false;
+        };
+        let Some(doc_path) = doc.path.as_deref() else {
+            return false;
+        };
+        self.lsps
+            .iter()
+            .find_map(|c| c.synced.get(doc_path))
+            .is_some_and(|&(v, revision)| v != version || revision != doc.revision)
     }
 
     /// Apply LSP TextEdits to buffer `idx` as one undo step. Overlapping
@@ -677,6 +725,14 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
+/// The tail of a workspace-edit status line for the changes that were refused.
+pub(crate) fn refused_note(refused: usize) -> String {
+    match refused {
+        0 => String::new(),
+        n => format!(", {n} refused (stale, or outside the project)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::editor::tests::editor_with;
@@ -720,7 +776,7 @@ mod tests {
         let uri = crate::lsp::uri_from_path(&file);
         let edit = json!({"documentChanges": [{"textDocument": {"uri": uri, "version": 1},
             "edits": [{"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6}}, "newText": "new"}]}]});
-        assert_eq!(editor.apply_workspace_edit(&edit), 1);
+        assert_eq!(editor.apply_workspace_edit(&edit), (1, 0));
         let idx = editor.open_buffer(&file).expect("opened as a buffer");
         assert_eq!(editor.documents[idx].text.to_string(), "fn new() {}\n");
         assert!(
@@ -739,5 +795,79 @@ mod tests {
         editor.doc_mut().cursor = 3;
         editor.doc_mut().anchor = 3; // the space after `let`
         assert_eq!(editor.word_at_cursor(), "let");
+    }
+
+    #[test]
+    fn a_delete_outside_the_project_is_refused() {
+        let outside = std::env::temp_dir().join(format!("crow-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("keep.txt");
+        std::fs::write(&victim, "mine").unwrap();
+        // No file open: the project is the launch directory (this crate).
+        let mut editor = editor_with("");
+        let uri = crate::lsp::uri_from_path(&victim);
+        let edit = json!({"documentChanges": [{"kind": "delete", "uri": uri}]});
+        assert_eq!(editor.apply_workspace_edit(&edit), (0, 1));
+        assert!(victim.exists());
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_directory_is_only_deleted_whole_when_the_edit_says_recursive() {
+        let proj = std::env::temp_dir().join(format!("crow-proj-del-{}", std::process::id()));
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "").unwrap();
+        std::fs::write(proj.join("sub/f.txt"), "x").unwrap();
+        std::fs::write(proj.join("a.txt"), "").unwrap();
+        let mut editor =
+            crate::editor::Editor::new(vec![proj.join("a.txt")], (80, 24), &Default::default())
+                .unwrap();
+        let delete = |recursive: bool| {
+            json!({"documentChanges": [{"kind": "delete",
+                "uri": crate::lsp::uri_from_path(&proj.join("sub")),
+                "options": {"recursive": recursive}}]})
+        };
+        editor.apply_workspace_edit(&delete(false));
+        assert!(proj.join("sub/f.txt").exists(), "not recursive: kept");
+        editor.apply_workspace_edit(&delete(true));
+        assert!(!proj.join("sub").exists());
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    /// The server computed an edit against a version we've typed past: its
+    /// offsets point into text that is gone, so it must not be applied.
+    #[test]
+    fn an_edit_for_a_version_we_have_moved_past_is_refused() {
+        let dir = std::env::temp_dir().join(format!("crow-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.txt");
+        std::fs::write(&file, "fn old() {}\n").unwrap();
+        let mut editor =
+            crate::editor::Editor::new(vec![file.clone()], (80, 24), &Default::default()).unwrap();
+        // A stand-in server: `cat` answers nothing, and the sync state is set
+        // by hand as if version 3 had been sent at the current revision.
+        let mut client = crate::lsp::Client::spawn(&dir, "cat").expect("cat");
+        client
+            .synced
+            .insert(file.clone(), (3, editor.doc().revision));
+        editor.lsps.push(client);
+        let uri = crate::lsp::uri_from_path(&file);
+        let rename = |version: i64| {
+            json!({"documentChanges": [{"textDocument": {"uri": uri, "version": version},
+                "edits": [{"range": {"start": {"line": 0, "character": 3},
+                    "end": {"line": 0, "character": 6}}, "newText": "new"}]}]})
+        };
+        assert_eq!(
+            editor.apply_workspace_edit(&rename(2)),
+            (0, 1),
+            "an older version"
+        );
+        assert_eq!(editor.apply_workspace_edit(&rename(3)), (1, 0));
+        assert_eq!(editor.doc().text.to_string(), "fn new() {}\n");
+        // The buffer has moved on since version 3; the same edit again is stale.
+        assert_eq!(editor.apply_workspace_edit(&rename(3)), (0, 1));
+        assert_eq!(editor.doc().text.to_string(), "fn new() {}\n");
+        editor.shutdown_lsps();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

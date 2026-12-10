@@ -209,18 +209,27 @@ impl KeyTrie {
         }
     }
 
+    /// `bind_str` for crow's own defaults, where a typo is a bug in crow.
+    #[track_caller]
+    pub fn bind_default(&mut self, sequence: &str, command_name: &str) {
+        let bound = self.bind_str(sequence, command_name);
+        debug_assert!(
+            bound,
+            "bad default binding: {sequence:?} = {command_name:?}"
+        );
+    }
+
     /// Bind a sequence written as a string, e.g. `"dd"` or `"C-w v"`.
     ///
     /// Space-separated tokens are parsed individually; a single token with no
     /// modifiers is treated as a sequence of character keys, so `"dd"` means
     /// `d` then `d`.
-    pub fn bind_str(&mut self, sequence: &str, command_name: &str) {
-        let command = match crate::commands::find(command_name) {
-            Some(c) => c,
-            None => {
-                debug_assert!(false, "unknown command: {command_name}");
-                return;
-            }
+    ///
+    /// False, and nothing bound, for an unknown command or a sequence that
+    /// names no key: binding an empty sequence would replace the whole trie.
+    pub fn bind_str(&mut self, sequence: &str, command_name: &str) -> bool {
+        let Some(command) = crate::commands::find(command_name) else {
+            return false;
         };
 
         let mut keys = Vec::new();
@@ -230,12 +239,15 @@ impl KeyTrie {
             } else if let Some(key) = Key::parse(token) {
                 keys.push(key);
             } else {
-                debug_assert!(false, "unparseable key: {token}");
-                return;
+                return false;
             }
+        }
+        if keys.is_empty() {
+            return false;
         }
 
         self.bind(&keys, command);
+        true
     }
 
     /// The keys available after `prefix`: (key, command name), with `…` for
@@ -380,6 +392,21 @@ mod tests {
         let map = KeyTrie::new();
         assert!(matches!(
             map.lookup(&[Key::char('q')]),
+            KeymapResult::NotFound
+        ));
+    }
+
+    /// A sequence that names no key (`" "`, `"C-"`) or an unknown command is
+    /// refused, and the keys already bound survive it.
+    #[test]
+    fn a_binding_that_names_no_key_is_refused() {
+        let mut trie = KeyTrie::new();
+        assert!(trie.bind_str("h", "move_left"));
+        assert!(!trie.bind_str(" ", "move_right"));
+        assert!(!trie.bind_str("C-", "move_right"));
+        assert!(!trie.bind_str("x", "no_such_command"));
+        assert!(!matches!(
+            trie.lookup(&[Key::char('h')]),
             KeymapResult::NotFound
         ));
     }

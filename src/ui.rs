@@ -228,7 +228,11 @@ fn render_window(
             })
             .collect();
         // The bracket matching the one under the cursor glows like a cursor.
-        if let Some(m) = crate::position::matching_bracket(doc.text.slice(..), display_cursor) {
+        if let Some(m) = crate::position::matching_bracket_within(
+            doc.text.slice(..),
+            display_cursor,
+            crate::position::SCREEN_SCAN,
+        ) {
             curs.push(m);
         }
     }

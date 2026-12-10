@@ -129,6 +129,10 @@ pub struct Document {
     history: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
     group: usize,
+    /// `history.len()` when the text last matched disk; `None` once an edit
+    /// made after undoing past that point threw it away. Undo and redo land
+    /// back on it, which is how they know the buffer is clean again.
+    saved_at: Option<usize>,
 }
 
 impl Document {
@@ -169,6 +173,7 @@ impl Document {
             history: Vec::new(),
             redo_stack: Vec::new(),
             group: 0,
+            saved_at: Some(0),
         }
     }
 
@@ -206,6 +211,7 @@ impl Document {
         if crate::config::persistent_undo() && !large {
             doc.load_undo();
         }
+        doc.saved_at = Some(doc.history.len());
         if crate::config::swap_files() && !large {
             match doc.read_swap() {
                 Some(swapped) if doc.text != swapped.as_str() => doc.swap_found = true,
@@ -231,7 +237,7 @@ impl Document {
             new = new.replace("\r\n", "\n");
         }
         let changed = self.replace_all(&new);
-        self.modified = false;
+        self.mark_clean();
         self.disk_mtime = mtime;
         self.disk_conflict = None;
         Ok(changed)
@@ -282,9 +288,9 @@ impl Document {
         true
     }
 
-    /// Mark the buffer's coloring stale. The parse itself is deferred to
-    /// `settle_syntax`, because it is a full-file tree-sitter reparse and
-    /// doing one per keystroke is what made typing lag behind the keyboard.
+    /// Ask for a from-scratch parse (no tree yet, or a new language). Deferred
+    /// to `settle_syntax`, because it is a whole-file pass; edits to a buffer
+    /// that already has a tree go through `edit_syntax` instead.
     pub fn refresh_syntax(&mut self) {
         self.syntax_dirty = true;
     }
@@ -393,8 +399,14 @@ impl Document {
         Ok(())
     }
 
-    fn mark_saved(&mut self) {
+    /// The text is what its destination holds now.
+    pub fn mark_clean(&mut self) {
         self.modified = false;
+        self.saved_at = Some(self.history.len());
+    }
+
+    fn mark_saved(&mut self) {
+        self.mark_clean();
         self.disk_conflict = None;
         // Our own text is on disk now, so our swap file has done its job —
         // but one holding an earlier session's work keeps it until `:recover`
@@ -438,6 +450,13 @@ impl Document {
     /// must not flag it.
     pub fn restamp(&mut self) {
         self.disk_mtime = self.path.as_deref().and_then(disk_mtime);
+    }
+
+    /// Disk still holds what we last read or wrote. Only then may a rewrite
+    /// we caused be blessed with `restamp`: otherwise it would also bless
+    /// whatever external change got there first.
+    pub fn disk_in_sync(&self) -> bool {
+        self.path.as_deref().and_then(disk_mtime) == self.disk_mtime
     }
 
     pub fn name(&self) -> String {
@@ -695,6 +714,32 @@ impl Document {
             *a = tx.map_pos(*a, false);
             *c = tx.map_pos(*c, false);
         }
+        self.remap(&tx);
+        self.modified = true;
+        self.goal_col = None;
+
+        // Editing after undoing past the save point: that text is no longer
+        // reachable by undo or redo.
+        if self.saved_at.is_some_and(|s| s > self.history.len()) {
+            self.saved_at = None;
+        }
+        self.history.push(HistoryEntry {
+            forward: tx,
+            inverse,
+            cursor_before,
+            cursor_after: self.cursor,
+            group: self.group,
+        });
+        self.redo_stack.clear();
+        self.revision += 1;
+        self.edit_syntax(&before, range);
+    }
+
+    /// Carry every stored position through `tx`: anything that has to stay on
+    /// its text, whichever way the text changed (an edit, an undo, a redo).
+    /// Syntax spans aren't here: every edit marks them stale and they are
+    /// recollected before the next frame reads them.
+    fn remap(&mut self, tx: &Transaction) {
         for (p, _) in &mut self.inlay_hints {
             *p = tx.map_pos(*p, false);
         }
@@ -717,30 +762,6 @@ impl Document {
             *a = tx.map_pos(*a, true);
             *c = tx.map_pos(*c, false);
         }
-        // Slide the existing highlight spans through the edit, exactly as the
-        // cursors just were. The reparse that replaces them waits for a gap in
-        // typing, and until it lands these keep every colour on the text it
-        // belongs to instead of one character behind it.
-        if let Some(syntax) = &mut self.syntax {
-            for (start, end, _) in &mut syntax.spans {
-                *start = tx.map_pos(*start, true);
-                *end = tx.map_pos(*end, false);
-            }
-            syntax.spans.retain(|&(start, end, _)| start < end);
-        }
-        self.modified = true;
-        self.goal_col = None;
-
-        self.history.push(HistoryEntry {
-            forward: tx,
-            inverse,
-            cursor_before,
-            cursor_after: self.cursor,
-            group: self.group,
-        });
-        self.redo_stack.clear();
-        self.revision += 1;
-        self.edit_syntax(&before, range);
     }
 
     /// Close the current undo group. The next edit starts a new one.
@@ -775,13 +796,14 @@ impl Document {
             let range = entry.inverse.changed_range();
             self.log_lsp(&entry.inverse);
             entry.inverse.apply(&mut self.text);
+            self.remap(&entry.inverse);
             self.edit_syntax(&before, range);
             self.cursor = entry.cursor_before.min(self.text.len_chars());
             self.anchor = self.cursor;
             self.redo_stack.push(entry);
         }
 
-        self.modified = true;
+        self.modified = self.saved_at != Some(self.history.len());
         self.goal_col = None;
         // Any further edit must not join the group we just undid.
         self.group += 1;
@@ -806,13 +828,14 @@ impl Document {
             let range = entry.forward.changed_range();
             self.log_lsp(&entry.forward);
             entry.forward.apply(&mut self.text);
+            self.remap(&entry.forward);
             self.edit_syntax(&before, range);
             self.cursor = entry.cursor_after.min(self.text.len_chars());
             self.anchor = self.cursor;
             self.history.push(entry);
         }
 
-        self.modified = true;
+        self.modified = self.saved_at != Some(self.history.len());
         self.goal_col = None;
         self.revision += 1;
         true
@@ -1576,6 +1599,67 @@ mod tests {
         d.cursor = 3;
         d.clamp_cursor(true);
         assert_eq!(d.cursor, 3);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn doc(s: &str) -> Document {
+        Document {
+            text: Rope::from_str(s),
+            ..Document::empty()
+        }
+    }
+
+    /// Undo and redo move text just as edits do; a fold must ride along.
+    #[test]
+    fn undo_and_redo_keep_folds_on_their_lines() {
+        let mut d = doc("a\nb\nc\nd\ne\nf\n");
+        d.folds.push((d.line_start(3), d.line_start(4))); // d..e
+        d.delete_range(0, 2); // drop "a"
+        d.commit_undo_group();
+        assert_eq!(d.fold_lines().collect::<Vec<_>>(), [(2, 3)]);
+        d.undo();
+        assert_eq!(d.fold_lines().collect::<Vec<_>>(), [(3, 4)]);
+        d.redo();
+        assert_eq!(d.fold_lines().collect::<Vec<_>>(), [(2, 3)]);
+    }
+
+    #[test]
+    fn undo_back_to_the_saved_text_is_clean() {
+        let mut d = doc("x");
+        d.insert_at_cursor("y");
+        d.commit_undo_group();
+        assert!(d.modified);
+        d.undo();
+        assert!(!d.modified, "the text is what disk holds again");
+        d.redo();
+        assert!(d.modified);
+
+        // Saved after the edit, then undone past it and edited: the saved
+        // text can't be reached by undo or redo any more.
+        d.mark_clean();
+        d.undo();
+        assert!(d.modified);
+        d.insert_at_cursor("z");
+        d.commit_undo_group();
+        d.undo();
+        assert!(d.modified, "\"{}\" is not what was saved", d.text);
+    }
+
+    #[test]
+    fn disk_in_sync_notices_an_external_write() {
+        let path = std::env::temp_dir().join(format!("crow-sync-test-{}", std::process::id()));
+        std::fs::write(&path, "a\n").unwrap();
+        let mut d = Document::open(&path).unwrap();
+        assert!(d.disk_in_sync());
+        // Someone else wrote it. Faking our stamp, as the save test does,
+        // keeps this off the filesystem's timestamp resolution.
+        d.disk_mtime = Some(SystemTime::UNIX_EPOCH);
+        assert!(!d.disk_in_sync());
+        let _ = std::fs::remove_file(&path);
     }
 }
 

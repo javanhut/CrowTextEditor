@@ -5,9 +5,11 @@
 //! wiring out. Everything is optional; a missing file means defaults, and the
 //! first run writes a commented template to grow from.
 //!
-//! Parsed with a tiny TOML subset — `[sections]`, `key = value` with quoted
-//! strings and integers, `#` comments. ponytail: swap in the `toml` crate if
-//! the config ever needs arrays or nesting.
+//! Parsed with a tiny TOML subset — `[sections]`, `key = value` with basic
+//! (`"..."`, escapes) or literal (`'...'`) strings and integers, `#` comments.
+//! Lenient on purpose: a bare `theme = gruvbox` or a key bound twice still
+//! loads, which real TOML would reject wholesale. ponytail: the `toml` crate if
+//! the config ever needs arrays or nesting; it will refuse configs this accepts.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,6 +43,10 @@ pub struct Config {
     pub auto_reload: bool,
     /// Change markers in the gutter against the last ivaldi seal.
     pub vcs_gutter: bool,
+    /// Look up the latest version of each dependency in an open manifest
+    /// (Cargo.toml, package.json...). Off by default: it sends every
+    /// dependency name to the public registry, private ones included.
+    pub dep_versions: bool,
     /// What `space t` runs; empty means `$SHELL`, falling back to `/bin/sh`.
     pub shell: String,
     /// Extra bindings per mode: (key sequence, command name).
@@ -76,6 +82,7 @@ impl Default for Config {
             mouse: true,
             auto_reload: true,
             vcs_gutter: true,
+            dep_versions: false,
             shell: String::new(),
             keys_normal: Vec::new(),
             keys_insert: Vec::new(),
@@ -113,6 +120,7 @@ static AUTOSAVE: AtomicUsize = AtomicUsize::new(0);
 static MOUSE: AtomicBool = AtomicBool::new(true);
 static AUTO_RELOAD: AtomicBool = AtomicBool::new(true);
 static VCS_GUTTER: AtomicBool = AtomicBool::new(true);
+static DEP_VERSIONS: AtomicBool = AtomicBool::new(false);
 
 pub fn tab_width() -> usize {
     match BUFFER_TAB_WIDTH.get() {
@@ -222,6 +230,10 @@ pub fn vcs_gutter() -> bool {
     VCS_GUTTER.load(Ordering::Relaxed)
 }
 
+pub fn dep_versions() -> bool {
+    DEP_VERSIONS.load(Ordering::Relaxed)
+}
+
 /// Install the config's options and theme as the live values. False when the
 /// theme name was not recognised — startup ignores that, `:config!` reports it
 /// rather than looking like the reload did nothing.
@@ -245,6 +257,7 @@ pub fn apply(config: &Config) -> bool {
     MOUSE.store(config.mouse, Ordering::Relaxed);
     AUTO_RELOAD.store(config.auto_reload, Ordering::Relaxed);
     VCS_GUTTER.store(config.vcs_gutter, Ordering::Relaxed);
+    DEP_VERSIONS.store(config.dep_versions, Ordering::Relaxed);
     *FMT.lock().unwrap() = config.fmt.clone();
     *SHELL.lock().unwrap() = config.shell.clone();
     crate::theme::set(&config.theme)
@@ -874,6 +887,7 @@ autosave = 0             # write the file this many ms after typing pauses, so o
 mouse = true             # click, drag to select, wheel to scroll (shift+drag for the terminal's own selection)
 auto_reload = true       # a file changed on disk reloads if you haven't edited it
 vcs_gutter = true        # added/changed/deleted markers against the last ivaldi seal
+dep_versions = false     # latest-version badges in Cargo.toml/package.json/...; sends dependency names to the public registry
 # shell = "zsh"          # what space t / :term runs (default: $SHELL, then /bin/sh)
 
 # Language servers: file extension = server command. crow starts the first
@@ -902,14 +916,26 @@ rs = "rust-analyzer"
 
 /// Read the config, creating a commented template on first run.
 pub fn load() -> Config {
-    let path = path();
-    match std::fs::read_to_string(&path) {
+    load_from(&path())
+}
+
+fn load_from(path: &Path) -> Config {
+    match std::fs::read_to_string(path) {
         Ok(text) => parse(&text),
-        Err(_) => {
+        // Only a missing file is a first run. Anything else (bad UTF-8, an I/O
+        // error) is the user's config we failed to read, not ours to replace.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(&path, TEMPLATE);
+            let _ = std::fs::write(path, TEMPLATE);
+            Config::default()
+        }
+        Err(e) => {
+            eprintln!(
+                "crow: {}: {e}; using defaults, file left as is",
+                path.display()
+            );
             Config::default()
         }
     }
@@ -977,6 +1003,9 @@ fn parse(text: &str) -> Config {
                 "mouse" => config.mouse = value.parse().unwrap_or(config.mouse),
                 "auto_reload" => config.auto_reload = value.parse().unwrap_or(config.auto_reload),
                 "vcs_gutter" => config.vcs_gutter = value.parse().unwrap_or(config.vcs_gutter),
+                "dep_versions" => {
+                    config.dep_versions = value.parse().unwrap_or(config.dep_versions)
+                }
                 "shell" => config.shell = value,
                 _ => {}
             },
@@ -994,22 +1023,35 @@ fn parse(text: &str) -> Config {
     config
 }
 
+/// The chars of `line` outside quoted strings, with their byte offsets.
+/// `"..."` honours backslash escapes; `'...'` is literal, as in TOML.
+fn outside_strings(line: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    line.char_indices().filter(move |&(_, c)| {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => return true,
+        }
+        false
+    })
+}
+
 /// Drop a `#` comment, ignoring `#` inside quoted strings.
 fn strip_comment(line: &str) -> &str {
-    let mut in_string = false;
-    for (i, c) in line.char_indices() {
-        match c {
-            '"' => in_string = !in_string,
-            '#' if !in_string => return &line[..i],
-            _ => {}
-        }
+    match outside_strings(line).find(|&(_, c)| c == '#') {
+        Some((i, _)) => &line[..i],
+        None => line,
     }
-    line
 }
 
 /// `key = value` with optionally quoted key and value.
 fn split_kv(line: &str) -> Option<(String, String)> {
-    let eq = find_unquoted_eq(line)?;
+    let (eq, _) = outside_strings(line).find(|&(_, c)| c == '=')?;
     let key = unquote(line[..eq].trim());
     let value = unquote(line[eq + 1..].trim());
     if key.is_empty() {
@@ -1019,23 +1061,30 @@ fn split_kv(line: &str) -> Option<(String, String)> {
     }
 }
 
-fn find_unquoted_eq(line: &str) -> Option<usize> {
-    let mut in_string = false;
-    for (i, c) in line.char_indices() {
-        match c {
-            '"' => in_string = !in_string,
-            '=' if !in_string => return Some(i),
-            _ => {}
+/// A TOML string's contents: `'...'` as written, `"..."` with escapes
+/// resolved; anything unquoted as is.
+fn unquote(s: &str) -> String {
+    if let Some(literal) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return literal.to_string();
+    }
+    let Some(basic) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(basic.len());
+    let mut chars = basic.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
         }
     }
-    None
-}
-
-fn unquote(s: &str) -> String {
-    s.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s)
-        .to_string()
+    out
 }
 
 #[cfg(test)]
@@ -1189,7 +1238,9 @@ py = "pyright-langserver --stdio"
         assert!(install_command("jdtls", Some(Pm::Rvn))
             .unwrap()
             .ends_with("rvn install -y jdtls"));
-        assert!(install_command("jdtls", Some(Pm::Pacman)).is_none());
+        // pacman can't reach the AUR. Whatever the fallback is (Homebrew, when
+        // this machine has it), it isn't pacman.
+        assert!(!install_command("jdtls", Some(Pm::Pacman)).is_some_and(|c| c.contains("pacman")));
     }
 
     /// A distro that has no package for a tool gets a build from the tool's
@@ -1269,5 +1320,46 @@ py = "pyright-langserver --stdio"
             .collect();
         assert_eq!(names, ["a.txt", "b.txt"]);
         std::env::remove_var("XDG_STATE_HOME");
+    }
+
+    /// Only a missing config is a first run. One that exists but can't be
+    /// read is the user's, and must survive.
+    #[test]
+    fn an_unreadable_config_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("crow-cfg-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let latin1 = dir.join("crow.toml");
+        let bytes = b"theme = \"gruvbox\" # caf\xe9\n";
+        std::fs::write(&latin1, bytes).unwrap();
+        let _ = load_from(&latin1);
+        assert_eq!(std::fs::read(&latin1).unwrap(), bytes, "not replaced");
+
+        let fresh = dir.join("missing.toml");
+        let _ = load_from(&fresh);
+        assert!(std::fs::read_to_string(&fresh)
+            .unwrap()
+            .contains("[options]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strings_follow_toml_quoting() {
+        let config = parse(concat!(
+            "[options]\n",
+            "shell = 'zsh -l' # a literal string\n",
+            "[keys.normal]\n",
+            "\"\\\"\" = \"search\"\n",
+            "\"a#b\" = \"quit\" # '#' inside quotes is not a comment\n",
+            "\"C-\\\\\" = \"save\"\n",
+        ));
+        assert_eq!(config.shell, "zsh -l");
+        assert_eq!(
+            config.keys_normal,
+            vec![
+                ("\"".to_string(), "search".to_string()),
+                ("a#b".to_string(), "quit".to_string()),
+                ("C-\\".to_string(), "save".to_string()),
+            ]
+        );
     }
 }

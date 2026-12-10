@@ -1820,9 +1820,11 @@ fn run_formatter(editor: &mut Editor) -> Option<Result<&'static str, String>> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let command = crate::config::formatter(ext)?;
     // A `{file}` command was handed the path, so it may rewrite the file itself
-    // (`rustfmt {file}`) instead of filtering stdin. That is still our write —
+    // (`rustfmt {file}`) instead of filtering stdin. That is still our write:
     // re-stamp below so the save guard does not read it as an external edit.
-    let in_place = command.contains("{file}");
+    // But only when disk matched us beforehand. Otherwise the re-stamp would
+    // also bless an external change (a checkout) and the save would clobber it.
+    let in_place = command.contains("{file}") && editor.doc().disk_in_sync();
     // `{tmp}`: a formatter that rewrites the file it is given rather than
     // filtering stdin (`oxigen fmt`) gets a copy of the *buffer* — on :w the
     // real file is still the unformatted version, and may not exist yet.
@@ -1835,11 +1837,15 @@ fn run_formatter(editor: &mut Editor) -> Option<Result<&'static str, String>> {
             return Some(Err(format!("{}: {e}", tmp.display())));
         }
     }
-    let command = command
-        .replace("{file}", &path.to_string_lossy())
-        .replace("{tmp}", &tmp.as_deref().unwrap_or(&path).to_string_lossy());
-    let mut words = command.split_whitespace();
-    let program = words.next().unwrap_or("");
+    // Split the template, then fill in each word, so a path with a space in
+    // it stays one argument.
+    let file = path.to_string_lossy();
+    let tmp_or_file = tmp.as_deref().unwrap_or(&path).to_string_lossy();
+    let mut words = command
+        .split_whitespace()
+        .map(|w| w.replace("{file}", &file).replace("{tmp}", &tmp_or_file));
+    let program = words.next().unwrap_or_default();
+    let program = program.as_str();
 
     let spawned = Proc::new(program)
         .args(words)
@@ -1862,8 +1868,17 @@ fn run_formatter(editor: &mut Editor) -> Option<Result<&'static str, String>> {
             return Some(Err(format!("{program}: {e}")));
         }
     };
-    let _ = child.stdin.take().unwrap().write_all(src.as_bytes());
-    let out = match child.wait_with_output() {
+    // Feed stdin from its own thread: a formatter that streams fills its
+    // stdout pipe and stops reading, and writing all of stdin first would
+    // then wait on it forever while it waits on us.
+    let mut stdin = child.stdin.take().unwrap();
+    let input = src.clone();
+    let feeder = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = child.wait_with_output();
+    let _ = feeder.join();
+    let out = match out {
         Ok(o) => o,
         Err(e) => {
             if let Some(tmp) = &tmp {
@@ -2407,8 +2422,11 @@ fn toggle_comment(editor: &mut Editor) {
         .into_iter()
         .filter_map(|l| {
             let text: String = doc.line(l).chars().take(doc.line_len(l)).collect();
-            let indent = text.len() - text.trim_start().len();
-            (!text.trim().is_empty()).then(|| (l, indent, text.trim_start().starts_with(token)))
+            let rest = text.trim_start();
+            // In chars, like every offset it is added to: a no-break or
+            // ideographic space is one char but two or three bytes.
+            let indent = text[..text.len() - rest.len()].chars().count();
+            (!rest.is_empty()).then(|| (l, indent, rest.starts_with(token)))
         })
         .collect();
     if lines.is_empty() {
@@ -2605,8 +2623,18 @@ fn quit(editor: &mut Editor) {
         editor.close_focused_window();
         return;
     }
-    if editor.doc().modified {
-        editor.set_status("Unsaved changes — use :q! to discard, or :w to write");
+    quit_if_all_saved(editor);
+}
+
+/// Quit, unless some buffer (any of them, not just this one: quitting closes
+/// them all) has changes that were never written.
+pub(crate) fn quit_if_all_saved(editor: &mut Editor) {
+    if let Some(doc) = editor.documents.iter().find(|d| d.modified) {
+        let msg = format!(
+            "{} has unsaved changes — :wa to write all, :q! to discard",
+            doc.name()
+        );
+        editor.set_status(msg);
         return;
     }
     editor.should_quit = true;
@@ -2723,6 +2751,23 @@ v10
         }
         press(&mut editor, "gc");
         assert_eq!(editor.doc().text.to_string(), "# a\n#     b\n\n#   c\n");
+    }
+
+    /// Indent that isn't ASCII (a no-break space, an ideographic space) is
+    /// more bytes than chars; the token still goes in, and comes out, right
+    /// after it, including on a last line with nothing after it to absorb an
+    /// offset that runs long.
+    #[test]
+    fn gc_measures_unicode_indent_in_chars() {
+        let mut editor = editor_named("\u{3000}x", "x.py");
+        press(&mut editor, "gc");
+        assert_eq!(editor.doc().text.to_string(), "\u{3000}# x");
+        press(&mut editor, "gc");
+        assert_eq!(editor.doc().text.to_string(), "\u{3000}x");
+
+        let mut editor = editor_named("\u{a0}# x\n", "x.py");
+        press(&mut editor, "gc");
+        assert_eq!(editor.doc().text.to_string(), "\u{a0}x\n");
     }
 
     #[test]

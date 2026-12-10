@@ -285,7 +285,7 @@ impl Editor {
             if let KeyCode::Char(c) = key.code {
                 if c.is_ascii_digit() && !(c == '0' && self.count.is_none()) {
                     let digit = c.to_digit(10).unwrap() as usize;
-                    self.count = Some(self.count.unwrap_or(0).saturating_mul(10) + digit);
+                    self.count = Some((self.count.unwrap_or(0) * 10 + digit).min(super::MAX_COUNT));
                     return;
                 }
             }
