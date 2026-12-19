@@ -3922,9 +3922,9 @@ pub(crate) mod tests {
         let mut editor = editor_with("a\n");
         let (tx, rx) = std::sync::mpsc::channel();
         editor.wake_tx = tx;
-        // A slow start, then a line editor taking over: it asks where the
-        // cursor is, and reads the answer with whatever came along.
-        let script = "sleep 0.3; stty -icanon -echo; printf '\\033[6n'; \
+        // A slow start, then a line editor taking over: a moment later it asks
+        // where the cursor is, and reads the answer with whatever came along.
+        let script = "sleep 0.3; stty -icanon -echo; sleep 0.04; printf '\\033[6n'; \
             dd bs=64 count=1 >/dev/null 2>&1; printf 'ready>'; cat";
         editor.show_terminal_running("sh", &["-c".into(), script.into()]);
         press(&mut editor, "C-w j");

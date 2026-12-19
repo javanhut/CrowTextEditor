@@ -48,6 +48,8 @@ pub struct Terminal {
     heard: Instant,
     /// Text to type once the prompt is up.
     held: String,
+    /// Since when the shell has been reading keys, while `held` waits for it.
+    keys_since: Option<Instant>,
 }
 
 /// How long a new shell gets to put its prompt up. One with no line editor
@@ -116,6 +118,7 @@ impl Terminal {
             starting: Some(Instant::now()),
             heard: Instant::now(),
             held: String::new(),
+            keys_since: None,
         })
     }
 
@@ -181,7 +184,15 @@ impl Terminal {
             return false;
         }
         if let Some(at) = self.starting {
-            let up = self.reads_keys() && self.heard.elapsed() >= SETTLED;
+            // Quiet since it took the keys over, too: a shell that has said
+            // nothing yet is quiet, and its prompt still to come.
+            self.keys_since = match self.keys_since {
+                _ if !self.reads_keys() => None,
+                None => Some(Instant::now()),
+                since => since,
+            };
+            let up = self.keys_since.is_some_and(|t| t.elapsed() >= SETTLED)
+                && self.heard.elapsed() >= SETTLED;
             if !up && at.elapsed() < STARTUP {
                 return false;
             }
