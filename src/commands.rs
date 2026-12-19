@@ -1383,7 +1383,6 @@ fn copy_line(editor: &mut Editor) {
     doc.anchor = doc.cursor;
 }
 
-// ponytail: one unnamed register; named registers when someone misses them.
 // A register ending in a newline came from a line selection and pastes linewise.
 // ---- rewriting selections in place -----------------------------------------
 

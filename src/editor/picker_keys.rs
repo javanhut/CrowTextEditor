@@ -63,7 +63,7 @@ impl Editor {
 
     /// After the query changed: preview a theme, or ask the language server
     /// for the workspace symbols matching it.
-    fn picker_query_changed(&mut self) {
+    pub(super) fn picker_query_changed(&mut self) {
         self.picker_preview();
         let query = match &self.picker {
             Some(p) if matches!(p.kind, crate::picker::Kind::WorkspaceSymbols { .. }) => {

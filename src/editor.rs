@@ -2228,7 +2228,14 @@ impl Editor {
                     self.update_search_preview();
                 }
             }
-            Mode::Picker => {} // ponytail: paste into pickers when someone misses it
+            Mode::Picker => {
+                // Like the command line: only the first line makes sense.
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.query.push_str(text.lines().next().unwrap_or(""));
+                    picker.requery();
+                }
+                self.picker_query_changed();
+            }
             Mode::Terminal => {
                 if let Some(t) = self.terminal.as_mut() {
                     t.paste(&text);
@@ -2809,6 +2816,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_and_redo_bring_back_every_cursor() {
+        let mut editor = editor_with("foo bar\nfoo baz");
+        press(&mut editor, "C");
+        press(&mut editor, "iX <esc>");
+        assert_eq!(editor.doc().text.to_string(), "Xfoo bar\nXfoo baz");
+        press(&mut editor, ",");
+        press(&mut editor, "u");
+        assert_eq!(editor.doc().text.to_string(), "foo bar\nfoo baz");
+        assert_eq!(editor.doc().cursor, 0);
+        assert_eq!(editor.doc().extra, vec![(8, 8)]);
+        press(&mut editor, "C-r");
+        assert_eq!(editor.doc().text.to_string(), "Xfoo bar\nXfoo baz");
+        assert_eq!(editor.doc().extra.len(), 1);
+    }
+
+    #[test]
     fn colliding_cursors_merge() {
         let mut editor = editor_with("abc\ndef");
         press(&mut editor, "C");
@@ -3198,6 +3221,15 @@ pub(crate) mod tests {
         let (a, c) = (editor.doc().anchor, editor.doc().cursor);
         let sel = editor.doc().text.slice(a.min(c)..a.max(c)).to_string();
         assert_eq!(sel, "fn main() { let x = 1; }");
+    }
+
+    #[test]
+    fn paste_lands_in_the_picker_query() {
+        let mut editor = editor_with("hello");
+        press(&mut editor, "<space> c");
+        editor.handle_paste("quit\nignored");
+        press(&mut editor, "<enter>");
+        assert!(editor.should_quit);
     }
 
     #[test]

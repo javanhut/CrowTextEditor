@@ -22,6 +22,9 @@ struct HistoryEntry {
     inverse: Transaction,
     cursor_before: usize,
     cursor_after: usize,
+    /// The other cursors before the edit, so undo brings back the whole
+    /// fleet; redo maps them through `forward`.
+    extra_before: Vec<usize>,
     group: usize,
 }
 
@@ -702,6 +705,7 @@ impl Document {
 
         let inverse = tx.invert(&self.text);
         let cursor_before = self.cursor;
+        let extra_before = self.extra.iter().map(|&(_, c)| c).collect();
         let range = tx.changed_range();
         let before = self.text.clone(); // ropes are copy-on-write: this is cheap
         self.log_lsp(&tx);
@@ -728,6 +732,7 @@ impl Document {
             inverse,
             cursor_before,
             cursor_after: self.cursor,
+            extra_before,
             group: self.group,
         });
         self.redo_stack.clear();
@@ -782,10 +787,6 @@ impl Document {
             Some(entry) => entry.group,
             None => return false,
         };
-        // ponytail: undo restores one cursor, not the fleet; per-entry cursor
-        // sets would need recording extras in HistoryEntry.
-        self.extra.clear();
-
         while self
             .history
             .last()
@@ -798,11 +799,18 @@ impl Document {
             entry.inverse.apply(&mut self.text);
             self.remap(&entry.inverse);
             self.edit_syntax(&before, range);
-            self.cursor = entry.cursor_before.min(self.text.len_chars());
+            let len = self.text.len_chars();
+            self.cursor = entry.cursor_before.min(len);
             self.anchor = self.cursor;
+            self.extra = entry
+                .extra_before
+                .iter()
+                .map(|&c| (c.min(len), c.min(len)))
+                .collect();
             self.redo_stack.push(entry);
         }
 
+        self.dedupe_cursors();
         self.modified = self.saved_at != Some(self.history.len());
         self.goal_col = None;
         // Any further edit must not join the group we just undid.
@@ -816,7 +824,6 @@ impl Document {
             Some(entry) => entry.group,
             None => return false,
         };
-        self.extra.clear();
 
         while self
             .redo_stack
@@ -830,11 +837,19 @@ impl Document {
             entry.forward.apply(&mut self.text);
             self.remap(&entry.forward);
             self.edit_syntax(&before, range);
-            self.cursor = entry.cursor_after.min(self.text.len_chars());
+            let len = self.text.len_chars();
+            self.cursor = entry.cursor_after.min(len);
             self.anchor = self.cursor;
+            self.extra = entry
+                .extra_before
+                .iter()
+                .map(|&c| entry.forward.map_pos(c, false).min(len))
+                .map(|c| (c, c))
+                .collect();
             self.history.push(entry);
         }
 
+        self.dedupe_cursors();
         self.modified = self.saved_at != Some(self.history.len());
         self.goal_col = None;
         self.revision += 1;
@@ -907,6 +922,7 @@ impl Document {
                 "i": e.inverse.to_json(),
                 "cb": e.cursor_before,
                 "ca": e.cursor_after,
+                "eb": e.extra_before,
                 "g": e.group,
             })
         };
@@ -947,6 +963,15 @@ impl Document {
                 inverse: Transaction::from_json(&v["i"])?,
                 cursor_before: v["cb"].as_u64()? as usize,
                 cursor_after: v["ca"].as_u64()? as usize,
+                // Absent in undo files written before extras were kept.
+                extra_before: v["eb"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| Some(c.as_u64()? as usize))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 group: v["g"].as_u64()? as usize,
             })
         };
