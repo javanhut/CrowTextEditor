@@ -21,7 +21,10 @@ impl Editor {
                 self.set_status(format!("recording @{c} — q stops"));
             }
             CharWait::MacroPlay(count) => self.play_macro(c, count),
-            CharWait::Find(find, count) => self.find_char(find, c, count, false),
+            CharWait::Find(find, count) => {
+                self.find_char(find, c, count, false);
+                self.mark_motion();
+            }
             CharWait::Replace => {
                 self.replace_chars(c);
                 self.doc_mut().commit_undo_group();

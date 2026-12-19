@@ -9,11 +9,12 @@
 //! `Document` logs every transaction as LSP change events, so a keystroke in
 //! a big file costs a few bytes on the pipe instead of the whole buffer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -98,9 +99,10 @@ pub struct Symbol {
 
 pub enum Event {
     /// A definition to jump to: path, line, UTF-16 column.
-    Definition(PathBuf, usize, usize),
+    /// Places to go: what was asked for ("definition", "references", …) and
+    /// where the server says it is.
+    Locations(&'static str, Vec<Location>),
     Hover(String),
-    References(Vec<Location>),
     /// A WorkspaceEdit to apply — from a rename, a code action, or the
     /// server's own `workspace/applyEdit` request.
     ApplyEdit(Value),
@@ -116,12 +118,13 @@ pub enum Event {
     /// TextEdits formatting the document the request was made for.
     Formatting(Vec<Value>),
     Diagnostics(PathBuf, Vec<Diagnostic>),
-    /// Completion candidates as (label, insert text, docs, whether the text
-    /// is snippet syntax), and whether they answer the ambient request made
+    /// A completion response, and whether it answers the ambient request made
     /// while an identifier was being typed rather than one the user asked for.
-    Completions(Vec<(String, String, String, bool)>, bool),
-    /// `completionItem/resolve` came back: (label, signature + docs).
-    CompletionResolved(String, String),
+    Completions(Value, bool),
+    /// `completionItem/resolve` came back, for an item still in the menu.
+    CompletionResolved(Value),
+    /// The same for one that has been accepted: its other edits (an import).
+    CompletionAccepted(Value),
     /// Inlay hints for the requested document, as (line, UTF-16 column,
     /// label), parameter-name hints left out.
     InlayHints(Vec<(usize, usize, String)>),
@@ -150,9 +153,8 @@ pub struct Client {
     queued: Vec<Value>,
     /// Per file: the LSP document version and the editor revision last synced.
     pub synced: HashMap<PathBuf, (i64, u64)>,
-    /// The raw items of the last completion response, by label — what
-    /// `completionItem/resolve` needs sent back to fetch the docs.
-    completion_items: HashMap<String, Value>,
+    /// The server answers `completionItem/resolve`.
+    resolves: bool,
     /// Characters the server said should pop the completion menu, from its
     /// initialize result: `.` almost everywhere, `<` for Oxigen's `x <int>`.
     triggers: Vec<char>,
@@ -167,8 +169,42 @@ pub struct Client {
     /// The highlight group of each semantic token type the server named in
     /// its legend; empty when it has no full-document semantic tokens.
     token_groups: Vec<u8>,
+    /// Asking for diagnostics, for a server that won't send them by itself.
+    pull: Option<Pull>,
     dead: bool,
 }
+
+/// `textDocument/diagnostic`, from a server that offers it.
+///
+/// Most that offer it publish diagnostics as well, and those are left to:
+/// the first time one publishes for an open file, this is dropped along with
+/// whatever it fetched. Only a server that never does (TypeScript 7) goes on
+/// being asked. Crow doesn't declare pull support in `initialize`, because
+/// that is what tells the others to stop publishing.
+#[derive(Default)]
+struct Pull {
+    /// The server's name for this set of diagnostics, sent back if given.
+    identifier: Option<String>,
+    /// An edit to one file can change another's diagnostics.
+    inter_file: bool,
+    /// Open files whose diagnostics are out of date.
+    due: HashSet<PathBuf>,
+    /// Not before this, after the server asked to be tried again.
+    retry_at: Option<Instant>,
+    files: HashMap<PathBuf, Pulled>,
+}
+
+#[derive(Default)]
+struct Pulled {
+    /// The request in flight, and the editor revision it is about.
+    asked: Option<(i64, u64)>,
+    /// The last answer's id: the server can say "unchanged" instead of
+    /// sending the same list again.
+    result_id: Option<String>,
+}
+
+/// How long to leave a server that cancelled a pull before asking again.
+const PULL_RETRY: Duration = Duration::from_millis(250);
 
 impl Client {
     /// Spawn a server from a command line like `"pyright-langserver --stdio"`.
@@ -216,13 +252,14 @@ impl Client {
             ready: false,
             queued: Vec::new(),
             synced: HashMap::new(),
-            completion_items: HashMap::new(),
+            resolves: false,
             triggers: Vec::new(),
             signature_triggers: Vec::new(),
             sync_kind: 1,
             formatting: false,
             inlay_hints: false,
             token_groups: Vec::new(),
+            pull: None,
             dead: false,
         };
         client.send_request(
@@ -244,7 +281,9 @@ impl Client {
                         "completion": { "completionItem": {
                             "snippetSupport": true,
                             "documentationFormat": ["markdown", "plaintext"],
-                            "resolveSupport": { "properties": ["documentation", "detail"] }
+                            "resolveSupport": { "properties": [
+                                "documentation", "detail", "additionalTextEdits"
+                            ]}
                         }},
                         "references": {},
                         "inlayHint": {},
@@ -317,6 +356,7 @@ impl Client {
                 "text": text
             }}),
         );
+        self.diagnostics_due(path);
     }
 
     pub fn did_change(&mut self, path: &Path, text: String, revision: u64) {
@@ -333,6 +373,7 @@ impl Client {
                 "contentChanges": [{"text": text}]
             }),
         );
+        self.diagnostics_due(path);
     }
 
     /// Only the changed ranges, when the server takes incremental sync.
@@ -367,6 +408,7 @@ impl Client {
                 "contentChanges": events
             }),
         );
+        self.diagnostics_due(path);
     }
 
     /// Whether `did_change_incremental` is understood here.
@@ -380,6 +422,7 @@ impl Client {
                 "textDocument/didSave",
                 json!({"textDocument": {"uri": uri_from_path(path)}}),
             );
+            self.diagnostics_due(path);
         }
     }
 
@@ -434,6 +477,120 @@ impl Client {
         }
     }
 
+    /// `path` was opened, changed or saved: what was pulled for it, and for
+    /// any file that may depend on it, is out of date.
+    fn diagnostics_due(&mut self, path: &Path) {
+        let Some(pull) = self.pull.as_mut() else {
+            return;
+        };
+        if pull.inter_file {
+            pull.due.extend(self.synced.keys().cloned());
+        } else {
+            pull.due.insert(path.to_path_buf());
+        }
+    }
+
+    /// Ask for the diagnostics that are out of date, if this server has to
+    /// be asked. They arrive as `Event::Diagnostics`, like published ones.
+    pub fn pull_diagnostics(&mut self) {
+        let Some(pull) = self.pull.as_mut() else {
+            return;
+        };
+        if pull.due.is_empty() || pull.retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        pull.retry_at = None;
+        let identifier = pull.identifier.clone();
+        for path in std::mem::take(&mut pull.due) {
+            let Some(&(_, revision)) = self.synced.get(&path) else {
+                continue;
+            };
+            let mut params = json!({"textDocument": {"uri": uri_from_path(&path)}});
+            if let Some(id) = &identifier {
+                params["identifier"] = json!(id);
+            }
+            let last = self.pull.as_mut().and_then(|p| p.files.remove(&path));
+            let Pulled { asked, result_id } = last.unwrap_or_default();
+            if let Some(id) = &result_id {
+                params["previousResultId"] = json!(id);
+            }
+            // Still working on the text before this edit: never mind it.
+            if let Some((id, _)) = asked {
+                self.cancel(id);
+            }
+            self.send_request("textDocument/diagnostic", params, "diagnostics");
+            let asked = Some((self.next_id, revision));
+            if let Some(pull) = self.pull.as_mut() {
+                pull.files.insert(path, Pulled { asked, result_id });
+            }
+        }
+    }
+
+    /// Give up on a request; its answer, if one still comes, is ignored.
+    fn cancel(&mut self, id: i64) {
+        self.pending.remove(&id);
+        self.notify("$/cancelRequest", json!({"id": id}));
+    }
+
+    /// The answer to a pull: the file's whole list, "unchanged", or an error.
+    fn finish_pull(&mut self, id: i64, msg: &Value, events: &mut Vec<Event>) {
+        let Some(pull) = self.pull.as_mut() else {
+            return;
+        };
+        let Some((path, file)) = pull
+            .files
+            .iter_mut()
+            .find(|(_, f)| f.asked.is_some_and(|(asked, _)| asked == id))
+        else {
+            return;
+        };
+        let revision = file.asked.take().map(|(_, revision)| revision);
+        if let Some(err) = msg.get("error") {
+            // The server dropped it for being busy or overtaken, which is
+            // worth another try. Any other failure waits for the next edit.
+            let again = match err["code"].as_i64() {
+                Some(-32800 | -32801) => true,
+                Some(-32802) => err["data"]["retriggerRequest"].as_bool().unwrap_or(true),
+                _ => false,
+            };
+            if again {
+                pull.due.insert(path.clone());
+                pull.retry_at = Some(Instant::now() + PULL_RETRY);
+            }
+            return;
+        }
+        // About text since edited, which made the file due again.
+        if self.synced.get(path).map(|&(_, synced)| synced) != revision {
+            return;
+        }
+        let result = &msg["result"];
+        // "unchanged" has no items: what is on screen stands.
+        let Some(items) = result["items"].as_array() else {
+            return;
+        };
+        file.result_id = result["resultId"].as_str().map(str::to_string);
+        events.push(Event::Diagnostics(
+            published_path(path),
+            items.iter().filter_map(parse_diagnostic).collect(),
+        ));
+    }
+
+    /// The server published diagnostics for `path`. If that is an open file,
+    /// it needs no asking: stop, and take back what asking had turned up, so
+    /// nothing is left that its own updates won't clear.
+    fn stop_pulling_if_open(&mut self, path: &Path, events: &mut Vec<Event>) {
+        if self.pull.is_none() || !self.synced.keys().any(|p| published_path(p) == path) {
+            return;
+        }
+        let files = self.pull.take().map(|p| p.files).unwrap_or_default();
+        for (path, file) in files {
+            if let Some((id, _)) = file.asked {
+                self.cancel(id);
+            }
+            events.push(Event::Diagnostics(published_path(&path), Vec::new()));
+        }
+    }
+
     /// A request at a cursor position; `tag` is "definition" or "hover".
     pub fn request_position(
         &mut self,
@@ -453,11 +610,16 @@ impl Client {
         );
     }
 
-    /// Ask the server to fill in docs for a completion item from the last
-    /// response; the answer arrives as `Event::CompletionResolved`.
-    pub fn resolve_completion(&mut self, label: &str) {
-        if let Some(item) = self.completion_items.get(label).cloned() {
-            self.send_request("completionItem/resolve", item, "resolve");
+    /// Ask the server to fill in what it left out of a completion item: the
+    /// docs of one in the menu, or the other edits of one just accepted.
+    pub fn resolve_completion(&mut self, item: Value, accepted: bool) {
+        if self.resolves {
+            let tag = if accepted {
+                "resolve_accepted"
+            } else {
+                "resolve"
+            };
+            self.send_request("completionItem/resolve", item, tag);
         }
     }
 
@@ -504,8 +666,8 @@ impl Client {
                 Err(TryRecvError::Disconnected) => {
                     if !self.dead {
                         self.dead = true;
-                        let name = self.command.split_whitespace().next().unwrap_or("server");
-                        events.push(Event::Status(format!("{name} exited")));
+                        let name = self.program();
+                        events.push(Event::Status(format!("{name} exited — :lsp-restart")));
                     }
                     break;
                 }
@@ -514,7 +676,40 @@ impl Client {
         events
     }
 
-    fn handle(&mut self, msg: Value, events: &mut Vec<Event>) {
+    /// A message meant for the user. Errors and warnings reach the status
+    /// line — a project that failed to load explains every feature that then
+    /// doesn't work; chattier ones don't.
+    fn server_says(&self, params: &Value, events: &mut Vec<Event>) {
+        let first = params["message"].as_str().and_then(|m| m.lines().next());
+        if let (Some(1 | 2), Some(text)) = (params["type"].as_u64(), first) {
+            events.push(Event::Status(format!("{}: {text}", self.program())));
+        }
+    }
+
+    /// The server's program name, without its arguments.
+    fn program(&self) -> &str {
+        self.command.split_whitespace().next().unwrap_or("server")
+    }
+
+    /// What to do about typescript-language-server not finding a TypeScript
+    /// it can drive. Its own message says to install `typescript`, which is
+    /// no help when that is there: TypeScript 7 has no tsserver.js, but is a
+    /// language server itself. Kept to one 80-column status line.
+    fn missing_tsserver_help(&self, error: &str) -> Option<String> {
+        if !error.contains("valid TypeScript installation") && !error.contains("no tsserver.js") {
+            return None;
+        }
+        let ext = self
+            .synced
+            .keys()
+            .find_map(|p| p.extension()?.to_str())
+            .unwrap_or("ts");
+        Some(format!(
+            "no tsserver.js: needs typescript@6, or for 7, [lsp] {ext} = \"tsc --lsp --stdio\""
+        ))
+    }
+
+    fn handle(&mut self, mut msg: Value, events: &mut Vec<Event>) {
         let method = msg.get("method").and_then(Value::as_str);
         let id = msg.get("id").cloned();
 
@@ -527,6 +722,10 @@ impl Client {
                     "workspace/inlayHint/refresh" | "workspace/semanticTokens/refresh"
                 ) {
                     events.push(Event::RefreshDecorations);
+                }
+                // Its buttons aren't offered, which null says; its text is.
+                if m == "window/showMessageRequest" {
+                    self.server_says(&msg["params"], events);
                 }
                 if m == "workspace/applyEdit" {
                     events.push(Event::ApplyEdit(msg["params"]["edit"].clone()));
@@ -552,28 +751,43 @@ impl Client {
                         .as_array()
                         .map(|a| a.iter().filter_map(parse_diagnostic).collect())
                         .unwrap_or_default();
+                    self.stop_pulling_if_open(&path, events);
                     events.push(Event::Diagnostics(path, diags));
                 }
             }
+            (Some("window/showMessage"), None) => self.server_says(&msg["params"], events),
             (Some(_), None) => {} // progress, logs — ignore
             // A response to one of our requests.
             (None, Some(id)) => {
-                let Some(tag) = id.as_i64().and_then(|i| self.pending.remove(&i)) else {
+                let Some(id) = id.as_i64() else {
                     return;
                 };
+                let Some(tag) = self.pending.remove(&id) else {
+                    return;
+                };
+                if tag == "diagnostics" {
+                    self.finish_pull(id, &msg, events);
+                    return;
+                }
                 if let Some(err) = msg.get("error") {
                     // Ambient requests fail quietly; ones the user asked for say why.
                     if !matches!(
                         tag,
                         "completion_typed"
                             | "resolve"
+                            | "resolve_accepted"
                             | "signature"
                             | "shutdown"
                             | "inlay_hints"
                             | "semantic_tokens"
                     ) {
                         let text = err["message"].as_str().unwrap_or("request failed");
-                        events.push(Event::Status(format!("{tag}: {text}")));
+                        let help = (tag == "initialize")
+                            .then(|| self.missing_tsserver_help(text))
+                            .flatten();
+                        events.push(Event::Status(
+                            help.unwrap_or_else(|| format!("{tag}: {text}")),
+                        ));
                     }
                     // A server that won't initialize never gets ready: drop
                     // it, or every later request queues forever in silence.
@@ -601,6 +815,7 @@ impl Client {
                             chars(&caps["signatureHelpProvider"]["triggerCharacters"]);
                         self.signature_triggers
                             .extend(chars(&caps["signatureHelpProvider"]["retriggerCharacters"]));
+                        self.resolves = caps["completionProvider"]["resolveProvider"] == true;
                         self.sync_kind = match &caps["textDocumentSync"] {
                             Value::Number(n) => n.as_u64().unwrap_or(1),
                             v => v["change"].as_u64().unwrap_or(1),
@@ -612,6 +827,14 @@ impl Client {
                         };
                         self.formatting = offered(&caps["documentFormattingProvider"]);
                         self.inlay_hints = offered(&caps["inlayHintProvider"]);
+                        let diagnostics = &caps["diagnosticProvider"];
+                        self.pull = offered(diagnostics).then(|| Pull {
+                            identifier: diagnostics["identifier"].as_str().map(str::to_string),
+                            inter_file: diagnostics["interFileDependencies"] == true,
+                            // Files opened while the server was starting.
+                            due: self.synced.keys().cloned().collect(),
+                            ..Pull::default()
+                        });
                         let tokens = &caps["semanticTokensProvider"];
                         if offered(&tokens["full"]) {
                             self.token_groups = tokens["legend"]["tokenTypes"]
@@ -631,33 +854,24 @@ impl Client {
                             self.write(&queued);
                         }
                     }
-                    "definition" => match parse_location(result) {
-                        Some((path, line, col)) => {
-                            events.push(Event::Definition(path, line, col));
-                        }
-                        None => events.push(Event::Status("no definition found".into())),
-                    },
+                    "definition" | "type definition" | "implementation" | "references" => {
+                        events.push(Event::Locations(tag, parse_locations(result)))
+                    }
                     "hover" => match hover_text(result) {
                         Some(text) => events.push(Event::Hover(text)),
                         None => events.push(Event::Status("no hover info".into())),
                     },
                     "completion" | "completion_typed" => {
-                        self.completion_items = raw_items(result);
+                        // Taken, not copied: it can run to megabytes.
                         events.push(Event::Completions(
-                            parse_completions(result),
+                            msg["result"].take(),
                             tag == "completion_typed",
                         ))
                     }
-                    "resolve" => {
-                        let item = result;
-                        if let Some(label) = item["label"].as_str() {
-                            events.push(Event::CompletionResolved(
-                                label.trim().to_string(),
-                                item_info(item),
-                            ));
-                        }
+                    "resolve" => events.push(Event::CompletionResolved(msg["result"].take())),
+                    "resolve_accepted" => {
+                        events.push(Event::CompletionAccepted(msg["result"].take()))
                     }
-                    "references" => events.push(Event::References(parse_locations(result))),
                     "rename" => {
                         if result.is_null() {
                             events.push(Event::Status("nothing to rename here".into()));
@@ -939,66 +1153,103 @@ fn symbol_kind(n: u64) -> &'static str {
     }
 }
 
-/// Accepts Location, Location[], and LocationLink[].
-fn parse_location(result: &Value) -> Option<(PathBuf, usize, usize)> {
-    let loc = if result.is_array() {
-        result.get(0)?
-    } else {
-        result
-    };
-    let (uri, range) = match loc.get("uri") {
-        Some(u) => (u, loc.get("range")?),
-        None => (
-            loc.get("targetUri")?,
-            loc.get("targetSelectionRange")
-                .or_else(|| loc.get("targetRange"))?,
-        ),
-    };
-    Some((
-        path_from_uri(uri.as_str()?)?,
-        range["start"]["line"].as_u64()? as usize,
-        range["start"]["character"].as_u64()? as usize,
-    ))
+/// One entry of the completion menu.
+#[derive(Debug, Clone, Default)]
+pub struct Candidate {
+    pub label: String,
+    /// What accepting it puts in.
+    pub text: String,
+    /// `text` is snippet syntax.
+    pub snippet: bool,
+    /// How many chars before the cursor it replaces: what was typed of it.
+    pub typed: usize,
+    /// Signature and docs; `None` until the server has been asked for them.
+    pub docs: Option<String>,
+    /// What typing is matched against, in lowercase.
+    filter: String,
+    sort: Option<String>,
+    /// The item as the server sent it, which resolving it wants back. Null
+    /// for crow's own words and paths.
+    pub raw: Value,
+    /// `raw` has been through `completionItem/resolve`.
+    pub resolved: bool,
 }
 
-/// CompletionItem[] or CompletionList; text preference is
-/// textEdit.newText > insertText > label. Snippet text (insertTextFormat 2)
-/// is passed through as such and flagged; `parse_snippet` expands it.
-fn parse_completions(result: &Value) -> Vec<(String, String, String, bool)> {
-    let items = result
-        .get("items")
-        .and_then(Value::as_array)
-        .or_else(|| result.as_array());
-    let Some(items) = items else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(100)
-        .filter_map(|item| {
-            let label = item["label"].as_str()?.trim().to_string();
-            let text = item["textEdit"]["newText"]
-                .as_str()
-                .or_else(|| item["insertText"].as_str());
-            let snippet = text.is_some() && item["insertTextFormat"].as_u64() == Some(2);
-            let text = text.map_or_else(|| label.clone(), str::to_string);
-            Some((label, text, item_info(item), snippet))
+impl Candidate {
+    /// A word or path of crow's own.
+    pub fn plain(text: String, typed: usize) -> Candidate {
+        Candidate {
+            label: text.clone(),
+            filter: text.to_lowercase(),
+            text,
+            typed,
+            ..Candidate::default()
+        }
+    }
+
+    /// A server's CompletionItem, if it goes with `typed`, the (lowercase)
+    /// text it would replace. Text preference is textEdit.newText >
+    /// insertText > label.
+    pub fn offered(item: Value, typed: &str) -> Option<Candidate> {
+        let label = item["label"].as_str()?.trim();
+        // Lists run to thousands; most are turned away here.
+        let filter = item["filterText"].as_str().unwrap_or(label).to_lowercase();
+        if !filter.starts_with(typed) {
+            return None;
+        }
+        let text = item["textEdit"]["newText"]
+            .as_str()
+            .or_else(|| item["insertText"].as_str());
+        Some(Candidate {
+            label: label.to_string(),
+            snippet: text.is_some() && item["insertTextFormat"].as_u64() == Some(2),
+            text: text.unwrap_or(label).to_string(),
+            typed: typed.chars().count(),
+            docs: Some(item_info(&item)).filter(|d| !d.is_empty()),
+            filter,
+            sort: item["sortText"].as_str().map(str::to_string),
+            raw: item,
+            resolved: false,
         })
-        .collect()
+    }
+
+    pub fn matches(&self, typed: &str) -> bool {
+        self.filter.starts_with(typed)
+    }
 }
 
-/// The raw completion items by label, kept for `completionItem/resolve`.
-fn raw_items(result: &Value) -> HashMap<String, Value> {
-    let items = result
-        .get("items")
-        .and_then(Value::as_array)
-        .or_else(|| result.as_array());
-    items
-        .into_iter()
-        .flatten()
-        .take(100)
-        .filter_map(|item| Some((item["label"].as_str()?.trim().to_string(), item.clone())))
-        .collect()
+/// The items of a CompletionItem[] or CompletionList, and whether the server
+/// left some out for want of more typing.
+pub fn completion_items(mut result: Value) -> (Vec<Value>, bool) {
+    let incomplete = result.get("isIncomplete") == Some(&Value::Bool(true));
+    let items = match result.get_mut("items") {
+        Some(items) => items.take(),
+        None => result,
+    };
+    match items {
+        Value::Array(items) => (items, incomplete),
+        _ => (Vec::new(), incomplete),
+    }
+}
+
+/// Put candidates in the server's order: by `sortText`, which stands in for
+/// the label of any without one. A list with none at all is in order already.
+pub fn sort_candidates(items: &mut [Candidate]) {
+    if items.iter().any(|c| c.sort.is_some()) {
+        items.sort_by(|a, b| {
+            let key = |c: &Candidate| c.sort.clone().unwrap_or_else(|| c.label.clone());
+            key(a).cmp(&key(b))
+        });
+    }
+}
+
+/// Where the text a completion item replaces begins, as (line, UTF-16 column).
+pub fn completion_start(item: &Value) -> Option<(usize, usize)> {
+    let start = &item["textEdit"]["range"]["start"];
+    Some((
+        start["line"].as_u64()? as usize,
+        start["character"].as_u64()? as usize,
+    ))
 }
 
 /// Signature (`detail`) and documentation of a completion item, for the
@@ -1186,17 +1437,20 @@ pub fn language_id(path: &Path) -> &str {
     match ext {
         "rs" => "rust",
         "py" => "python",
-        "ts" => "typescript",
+        "ts" | "mts" | "cts" => "typescript",
         "tsx" => "typescriptreact",
-        "js" => "javascript",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
         "c" | "h" => "c",
-        "cc" | "cpp" | "hpp" => "cpp",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
         "rb" => "ruby",
         "kt" => "kotlin",
         "hs" => "haskell",
         "ex" | "exs" => "elixir",
         "md" => "markdown",
-        "sh" => "shellscript",
+        "sh" | "bash" => "shellscript",
+        "yml" => "yaml",
+        "htm" => "html",
         "oxi" => "oxigen",
         other => other,
     }
@@ -1214,6 +1468,11 @@ pub fn uri_from_path(path: &Path) -> String {
         }
     }
     uri
+}
+
+/// `path` as a server names it when publishing: what diagnostics are kept by.
+fn published_path(path: &Path) -> PathBuf {
+    path_from_uri(&uri_from_path(path)).unwrap_or_else(|| path.to_path_buf())
 }
 
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
@@ -1338,17 +1597,318 @@ mod tests {
 
     #[test]
     fn locations_parse_in_all_shapes() {
+        let first = |v: &Value| {
+            let l = parse_locations(v).remove(0);
+            (l.path, l.line, l.col)
+        };
         let loc = json!({"uri": "file:///a.rs", "range": {"start": {"line": 3, "character": 7}}});
-        assert_eq!(
-            parse_location(&loc).unwrap(),
-            (PathBuf::from("/a.rs"), 3, 7)
-        );
+        assert_eq!(first(&loc), (PathBuf::from("/a.rs"), 3, 7));
         let link = json!([{"targetUri": "file:///b.rs",
             "targetSelectionRange": {"start": {"line": 1, "character": 2}}}]);
-        assert_eq!(
-            parse_location(&link).unwrap(),
-            (PathBuf::from("/b.rs"), 1, 2)
+        assert_eq!(first(&link), (PathBuf::from("/b.rs"), 1, 2));
+    }
+
+    /// A client past the handshake with a server offering `provider`, with
+    /// `/x/a.ts` and `/x/b.ts` open. `cat` stands in for the server: what is
+    /// sent comes back for `sent` to read, and the tests do the answering.
+    fn client_offering(provider: Value) -> Client {
+        let mut client = Client::spawn(Path::new("."), "cat").expect("cat");
+        client.did_open(Path::new("/x/a.ts"), String::new(), 1);
+        reply(
+            &mut client,
+            1,
+            json!({"capabilities": {"diagnosticProvider": provider}}),
         );
+        client.did_open(Path::new("/x/b.ts"), String::new(), 1);
+        client
+    }
+
+    fn reply(client: &mut Client, id: i64, result: Value) -> Vec<(PathBuf, Vec<String>)> {
+        receive(client, json!({"id": id, "result": result}))
+    }
+
+    /// Handle a message from the server; the diagnostics that came of it.
+    fn receive(client: &mut Client, msg: Value) -> Vec<(PathBuf, Vec<String>)> {
+        let mut events = Vec::new();
+        client.handle(msg, &mut events);
+        events
+            .into_iter()
+            .map(|e| match e {
+                Event::Diagnostics(path, d) => (path, d.into_iter().map(|d| d.message).collect()),
+                Event::Status(s) => panic!("said {s:?}"),
+                _ => panic!("not diagnostics"),
+            })
+            .collect()
+    }
+
+    fn report(messages: &[&str]) -> Value {
+        let items: Vec<Value> = messages
+            .iter()
+            .map(|m| json!({"range": {"start": {"line": 0, "character": 0}}, "message": m}))
+            .collect();
+        json!({"kind": "full", "resultId": messages.join(","), "items": items})
+    }
+
+    fn published(path: &str, messages: &[&str]) -> Value {
+        json!({"method": "textDocument/publishDiagnostics", "params": {
+            "uri": format!("file://{path}"), "diagnostics": report(messages)["items"]}})
+    }
+
+    /// The next message sent with `method`.
+    fn sent(client: &Client, method: &str) -> Value {
+        loop {
+            let msg = client
+                .rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{method} was never sent"));
+            if msg["method"] == method {
+                return msg;
+            }
+        }
+    }
+
+    /// The pull in flight for `path`.
+    fn asked(client: &Client, path: &str) -> Option<i64> {
+        let file = client.pull.as_ref()?.files.get(Path::new(path))?;
+        file.asked.map(|(id, _)| id)
+    }
+
+    #[test]
+    fn pulled_diagnostics_arrive_update_and_clear() {
+        let (a, b) = ("/x/a.ts", "/x/b.ts");
+        let mut client =
+            client_offering(json!({"identifier": "ts", "interFileDependencies": true}));
+        client.pull_diagnostics();
+        let request = sent(&client, "textDocument/diagnostic");
+        assert_eq!(request["params"]["identifier"], "ts");
+        assert!(request["params"].get("previousResultId").is_none());
+        // Both files are asked about, the one opened before the handshake too.
+        let id = asked(&client, a).unwrap();
+        let other = asked(&client, b).unwrap();
+        let got = reply(&mut client, id, report(&["bad", "worse"]));
+        assert_eq!(got, [(a.into(), vec!["bad".into(), "worse".into()])]);
+        assert_eq!(reply(&mut client, other, report(&[])), [(b.into(), vec![])]);
+        // Nothing has changed, so there is nothing to ask.
+        client.pull_diagnostics();
+        assert_eq!(asked(&client, a), None);
+
+        // An edit to one file asks about both again.
+        client.did_change(Path::new(a), "x".into(), 2);
+        client.pull_diagnostics();
+        assert!(asked(&client, b).is_some());
+        let id = asked(&client, a).unwrap();
+        // "Unchanged" leaves what is shown alone…
+        let unchanged = json!({"kind": "unchanged", "resultId": "bad,worse"});
+        assert_eq!(reply(&mut client, id, unchanged), []);
+        // …and an empty list, here after a save, clears it.
+        client.did_save(Path::new(a));
+        client.pull_diagnostics();
+        let id = asked(&client, a).unwrap();
+        assert_eq!(reply(&mut client, id, report(&[])), [(a.into(), vec![])]);
+        client.shutdown();
+    }
+
+    #[test]
+    fn a_pull_overtaken_by_an_edit_is_cancelled_or_ignored() {
+        let a = "/x/a.ts";
+        let mut client = client_offering(json!({"interFileDependencies": false}));
+        client.pull_diagnostics();
+        let first = asked(&client, a).unwrap();
+        // Edited, and not asked again yet: the answer is about the old text.
+        client.did_change(Path::new(a), "x".into(), 2);
+        assert_eq!(reply(&mut client, first, report(&["old"])), []);
+        client.pull_diagnostics();
+        let second = asked(&client, a).unwrap();
+        // Edited and asked again: the request in between is called off.
+        client.did_change(Path::new(a), "xy".into(), 3);
+        client.pull_diagnostics();
+        let cancel = sent(&client, "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], second);
+        assert_eq!(reply(&mut client, second, report(&["old"])), []);
+        let third = asked(&client, a).unwrap();
+        let got = reply(&mut client, third, report(&["new"]));
+        assert_eq!(got, [(a.into(), vec!["new".into()])]);
+        // The next pull names that answer.
+        client.did_change(Path::new(a), "z".into(), 4);
+        client.pull_diagnostics();
+        let last = loop {
+            let msg = sent(&client, "textDocument/diagnostic");
+            if msg["id"] == asked(&client, a).unwrap() {
+                break msg;
+            }
+        };
+        assert_eq!(last["params"]["previousResultId"], "new");
+        client.shutdown();
+    }
+
+    #[test]
+    fn a_failed_pull_is_quiet_and_retried_only_when_worth_it() {
+        let a = "/x/a.ts";
+        let mut client = client_offering(json!(true));
+        for (error, again) in [
+            (json!({"code": -32801, "message": "modified"}), true),
+            (json!({"code": -32802, "message": "busy"}), true),
+            (
+                json!({"code": -32802, "data": {"retriggerRequest": false}}),
+                false,
+            ),
+            (json!({"code": -32603, "message": "crashed"}), false),
+        ] {
+            client.did_change(Path::new(a), "x".into(), 2);
+            client.pull_diagnostics();
+            let id = asked(&client, a).unwrap();
+            assert_eq!(receive(&mut client, json!({"id": id, "error": error})), []);
+            // Not at once: a busy server isn't helped by being hammered.
+            client.pull_diagnostics();
+            assert_eq!(asked(&client, a), None, "{error}");
+            let pull = client.pull.as_mut().unwrap();
+            assert_eq!(pull.retry_at.take().is_some(), again, "{error}");
+            client.pull_diagnostics();
+            assert_eq!(asked(&client, a).is_some(), again, "{error}");
+        }
+        client.shutdown();
+    }
+
+    #[test]
+    fn a_server_that_publishes_is_left_to_it() {
+        let (a, b) = ("/x/a.ts", "/x/b.ts");
+        let mut client = client_offering(json!({"interFileDependencies": true}));
+        client.pull_diagnostics();
+        let (first, second) = (asked(&client, a).unwrap(), asked(&client, b).unwrap());
+        assert_eq!(reply(&mut client, first, report(&["pulled"])).len(), 1);
+        // A file that isn't open (a tsconfig.json) settles nothing.
+        let got = receive(&mut client, published("/x/tsconfig.json", &["option"]));
+        assert_eq!(got, [("/x/tsconfig.json".into(), vec!["option".into()])]);
+        assert!(client.pull.is_some());
+        // One that is does: what was pulled goes, and the published list,
+        // last, is what stands.
+        let got = receive(&mut client, published(a, &["pushed"]));
+        assert_eq!(got.last(), Some(&(a.into(), vec!["pushed".into()])));
+        assert!(got.contains(&(a.into(), vec![])));
+        assert_eq!(sent(&client, "$/cancelRequest")["params"]["id"], second);
+        assert_eq!(reply(&mut client, second, report(&["late"])), []);
+        // From here on it is never asked, and its updates pass straight through.
+        client.did_change(Path::new(a), "x".into(), 2);
+        client.pull_diagnostics();
+        assert!(!client.pending.values().any(|tag| *tag == "diagnostics"));
+        let got = receive(&mut client, published(a, &[]));
+        assert_eq!(got, [(a.into(), vec![])]);
+        client.shutdown();
+
+        // One that doesn't offer to be asked never is.
+        let mut client = client_offering(Value::Null);
+        client.pull_diagnostics();
+        assert!(!client.pending.values().any(|tag| *tag == "diagnostics"));
+        let got = receive(&mut client, published(a, &["pushed"]));
+        assert_eq!(got, [(a.into(), vec!["pushed".into()])]);
+        client.shutdown();
+    }
+
+    #[test]
+    fn server_errors_and_warnings_reach_the_user() {
+        let mut client = Client::spawn(Path::new("."), "cat -u").expect("cat");
+        let mut said = |msg: Value| {
+            let mut events = Vec::new();
+            client.handle(msg, &mut events);
+            match events.pop() {
+                Some(Event::Status(s)) => Some(s),
+                _ => None,
+            }
+        };
+        let show = |kind: u8| {
+            json!({"method": "window/showMessage",
+                "params": {"type": kind, "message": "no project\nsee the log"}})
+        };
+        assert_eq!(said(show(1)).as_deref(), Some("cat: no project"));
+        assert_eq!(said(show(2)).as_deref(), Some("cat: no project"));
+        assert_eq!(said(show(3)), None, "chatter");
+        let mut question = show(1);
+        question["method"] = json!("window/showMessageRequest");
+        question["id"] = json!(7);
+        assert_eq!(said(question).as_deref(), Some("cat: no project"));
+        // It has an answer coming, or the server waits for one.
+        let answer = loop {
+            let msg = client.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if msg["id"] == 7 {
+                break msg;
+            }
+        };
+        assert_eq!(answer, json!({"jsonrpc": "2.0", "id": 7, "result": null}));
+        client.shutdown();
+    }
+
+    #[test]
+    fn every_builtin_extension_has_the_protocols_language_name() {
+        for (ext, id) in [
+            ("jsx", "javascriptreact"),
+            ("mjs", "javascript"),
+            ("cjs", "javascript"),
+            ("mts", "typescript"),
+            ("tsx", "typescriptreact"),
+            ("hh", "cpp"),
+            ("bash", "shellscript"),
+            ("yml", "yaml"),
+            ("htm", "html"),
+            ("css", "css"),
+        ] {
+            assert_eq!(language_id(Path::new(&format!("a.{ext}"))), id);
+        }
+    }
+
+    /// Declaring pull support is what makes other servers stop publishing.
+    #[test]
+    fn pull_support_is_not_declared() {
+        let client = Client::spawn(Path::new("."), "cat").expect("cat");
+        let capabilities = &sent(&client, "initialize")["params"]["capabilities"];
+        assert!(capabilities["textDocument"]["publishDiagnostics"].is_object());
+        assert!(capabilities["textDocument"].get("diagnostic").is_none());
+        client.shutdown();
+    }
+
+    /// Both ways typescript-language-server 6 reports a TypeScript without a
+    /// tsserver.js, and an error that is none of its business.
+    #[test]
+    fn a_missing_tsserver_says_how_to_recover() {
+        let first_status = |error: &str| {
+            let body =
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": error}})
+                    .to_string();
+            let name = format!("crow-tsserver-{}-{}", std::process::id(), error.len());
+            let reply = std::env::temp_dir().join(name);
+            let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+            std::fs::write(&reply, frame).unwrap();
+            let command = format!("cat {}", reply.display());
+            let mut client = Client::spawn(Path::new("."), &command).unwrap();
+            client.did_open(Path::new("/x/a.mjs"), String::new(), 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let status = loop {
+                let events = client.poll();
+                if let Some(Event::Status(s)) = events.into_iter().next() {
+                    break s;
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(client.is_dead());
+            client.shutdown();
+            let _ = std::fs::remove_file(reply);
+            status
+        };
+        for error in [
+            "Request initialize failed with message: Could not find a valid TypeScript \
+             installation. Please ensure that the \"typescript\" dependency is installed.",
+            "The TypeScript of the workspace (TypeScript 7.0.2 at \"/x\") provides no \
+             tsserver.js. No other valid TypeScript installation was found. Exiting.",
+        ] {
+            let status = first_status(error);
+            assert!(status.contains("typescript@6"), "{status}");
+            assert!(status.contains("mjs = \"tsc --lsp --stdio\""), "{status}");
+            assert!(
+                status.chars().count() <= 80,
+                "cut off at 80 columns: {status}"
+            );
+        }
+        assert_eq!(first_status("no such root"), "initialize: no such root");
     }
 
     #[test]
@@ -1455,7 +2015,7 @@ mod tests {
         while Instant::now() < deadline && items.is_none() {
             for event in client.poll() {
                 if let Event::Completions(list, _) = event {
-                    items = Some(list);
+                    items = Some(completion_items(list).0);
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1463,7 +2023,7 @@ mod tests {
         client.shutdown();
         let items = items.expect("no completions arrived");
         assert!(
-            items.iter().any(|(label, ..)| label == "int"),
+            items.iter().any(|item| item["label"] == "int"),
             "the type list should be offered after `<`: {items:?}"
         );
     }
@@ -1505,8 +2065,8 @@ mod tests {
                 client.request_position("definition", "textDocument/definition", &file, 1, 13);
             }
             for event in client.poll() {
-                if let Event::Definition(path, line, _) = event {
-                    found = Some((path, line));
+                if let Event::Locations("definition", mut locs) = event {
+                    found = locs.pop().map(|l| (l.path, l.line));
                 }
             }
             std::thread::sleep(Duration::from_millis(100));

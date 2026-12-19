@@ -263,11 +263,14 @@ fn render_window(
     // in, and only when the viewport is parked inside a tall wrapped line.
     let mut next_sub = view_row;
     while row < rh as usize {
+        // The cursor's line is tinted edge to edge, every wrapped row of it.
+        let active = focused && line_idx == cursor_line;
+        let row_bg = theme.line_bg.filter(|_| active).unwrap_or(base_bg);
         queue!(
             out,
             cursor::MoveTo(rx, ry + row as u16),
             ResetColor,
-            SetBackgroundColor(base_bg)
+            SetBackgroundColor(row_bg)
         )?;
 
         if line_idx >= line_count {
@@ -316,14 +319,18 @@ fn render_window(
             .map(|d| d.severity)
             .min()
             .map(|s| if s == 1 { Color::Red } else { Color::Yellow });
+        if active {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
         queue!(
             out,
-            SetForegroundColor(diag_color.unwrap_or(if line_idx == cursor_line && focused {
+            SetForegroundColor(diag_color.unwrap_or(if active {
                 theme.gutter_cursor
             } else {
-                theme.gutter
+                theme.line_number
             })),
             Print(number),
+            SetAttribute(Attribute::NormalIntensity),
             SetForegroundColor(sign_color),
             Print(sign)
         )?;
@@ -337,7 +344,7 @@ fn render_window(
         // Whitespace the line ends on, so it can be tinted rather than left
         // invisible — except on the line being typed, where it is just the
         // space you have not finished typing after.
-        let trail = (crate::config::trailing_whitespace() && !(focused && line_idx == cursor_line))
+        let trail = (crate::config::trailing_whitespace() && !active)
             .then(|| trailing_start(line, line_len))
             .flatten();
         let style_of = |off: usize| -> Style {
@@ -390,7 +397,7 @@ fn render_window(
             queue!(out, Print(s))?;
             match overlay {
                 ST_SEL if monochrome => queue!(out, SetAttribute(Attribute::NoReverse))?,
-                ST_SEL | ST_TRAIL => queue!(out, SetBackgroundColor(base_bg))?,
+                ST_SEL | ST_TRAIL => queue!(out, SetBackgroundColor(row_bg))?,
                 ST_CURSOR => queue!(out, SetAttribute(Attribute::NoReverse))?,
                 _ => {}
             }
@@ -553,7 +560,7 @@ fn render_window(
                     queue!(
                         out,
                         cursor::MoveTo((x0 + level - view_col) as u16, ry + row as u16),
-                        SetBackgroundColor(base_bg),
+                        SetBackgroundColor(row_bg),
                         SetForegroundColor(theme.gutter),
                         Print("│"),
                         ResetColor
@@ -1543,7 +1550,7 @@ fn render_completion(editor: &Editor, out: &mut impl Write) -> std::io::Result<(
     let width = completion
         .items
         .iter()
-        .map(|(label, _)| label.chars().count())
+        .map(|item| item.label.chars().count())
         .max()
         .unwrap_or(0)
         .clamp(8, 40)
@@ -1563,7 +1570,7 @@ fn render_completion(editor: &Editor, out: &mut impl Write) -> std::io::Result<(
     let popup_bg = crate::theme::current().popup_bg;
 
     for row in 0..shown {
-        let Some((label, _)) = completion.items.get(start + row) else {
+        let Some(crate::lsp::Candidate { label, .. }) = completion.items.get(start + row) else {
             break;
         };
         let line: String = format!(" {label}").chars().take(width).collect();
@@ -1591,7 +1598,7 @@ fn render_completion(editor: &Editor, out: &mut impl Write) -> std::io::Result<(
         let doc = completion
             .items
             .get(completion.selected)
-            .and_then(|(label, _)| completion.docs.get(label))
+            .and_then(|item| item.docs.as_ref())
             .filter(|d| !d.is_empty()); // empty = resolve still in flight
         if let Some(doc) = doc {
             let text_w = 44;
@@ -2087,6 +2094,94 @@ mod tests {
             !String::from_utf8_lossy(&out).contains('│'),
             "no indent, no guide"
         );
+    }
+
+    /// What the terminal shows for a frame of `editor`.
+    fn screen(editor: &Editor) -> crate::vt::Screen {
+        crossterm::style::force_color_output(true); // whatever NO_COLOR says
+        let mut out = Vec::new();
+        render(editor, &mut out).unwrap();
+        let mut s = crate::vt::Screen::new(editor.size.0 as usize, editor.size.1 as usize);
+        s.feed(&out, &mut Vec::new());
+        s
+    }
+
+    fn col(c: Color) -> crate::vt::Col {
+        match c {
+            Color::Rgb { r, g, b } => crate::vt::Col::Rgb(r, g, b),
+            _ => crate::vt::Col::Default,
+        }
+    }
+
+    #[test]
+    fn the_cursor_line_is_tinted_edge_to_edge() {
+        let _guard = crate::theme::TEST_LOCK.lock().unwrap();
+        for name in ["tokyonight", "gruvbox"] {
+            crate::theme::set(name);
+            let theme = crate::theme::current();
+            let (bg, tint) = (col(theme.bg.unwrap()), col(theme.line_bg.unwrap()));
+            // Line 2 is indented, for its guide, and wraps onto a second row.
+            let long = format!("one\n    {}\nthree\n", "word ".repeat(20));
+            let mut editor = crate::editor::tests::editor_with(&long);
+            crate::editor::tests::press(&mut editor, "j");
+            let s = screen(&editor);
+            for (row, want) in [(0, bg), (1, tint), (2, tint), (3, bg)] {
+                assert!(
+                    s.row(0, row).iter().all(|c| c.bg == want),
+                    "{name}: row {row}"
+                );
+            }
+            // Its number is bold in the accent color; the rest are neither,
+            // and none of the boldness leaks into the text.
+            let (one, two) = (s.row(0, 0), s.row(0, 1));
+            assert_eq!((one[2].ch, one[2].fg), ('1', col(theme.line_number)));
+            assert_eq!(one[2].attrs & crate::vt::BOLD, 0);
+            assert_eq!((two[2].ch, two[2].fg), ('2', col(theme.gutter_cursor)));
+            assert_ne!(two[2].attrs & crate::vt::BOLD, 0);
+            assert_eq!(two[8].ch, 'w');
+            assert_eq!(two[8].attrs & crate::vt::BOLD, 0);
+
+            // A selection shows over the tint, which resumes after it.
+            crate::editor::tests::press(&mut editor, "0 w w");
+            let s = screen(&editor);
+            let bgs: Vec<_> = s.row(0, 1).iter().map(|c| c.bg).collect();
+            assert!(bgs.contains(&col(theme.selection)), "{name}");
+            assert_eq!(*bgs.last().unwrap(), tint, "{name}");
+        }
+        crate::theme::set("default");
+    }
+
+    #[test]
+    fn only_the_focused_window_tints_its_cursor_line() {
+        let _guard = crate::theme::TEST_LOCK.lock().unwrap();
+        crate::theme::set("tokyonight");
+        let mut editor = crate::editor::tests::editor_with("one\ntwo\n");
+        editor.split_window(true);
+        let tint = col(crate::theme::current().line_bg.unwrap());
+        let s = screen(&editor);
+        for (id, (x, y, w, _)) in editor.window_rects().0 {
+            let cells = &s.row(0, y as usize)[x as usize..(x + w) as usize];
+            let focused = id == editor.focused;
+            assert!(cells.iter().all(|c| (c.bg == tint) == focused), "{id}");
+        }
+        crate::theme::set("default");
+    }
+
+    #[test]
+    fn terminal_colored_themes_keep_the_terminals_background() {
+        let _guard = crate::theme::TEST_LOCK.lock().unwrap();
+        for name in ["default", "mono"] {
+            crate::theme::set(name);
+            let s = screen(&crate::editor::tests::editor_with("one\ntwo\n"));
+            let row = s.row(0, 0);
+            assert!(row[4..]
+                .iter()
+                .skip(1)
+                .all(|c| c.bg == crate::vt::Col::Default));
+            assert_ne!(row[2].attrs & crate::vt::BOLD, 0, "{name}");
+            assert_eq!(s.row(0, 1)[2].attrs & crate::vt::BOLD, 0, "{name}");
+        }
+        crate::theme::set("default");
     }
 
     /// What rust-analyzer really sends for a missing import. Its newlines,

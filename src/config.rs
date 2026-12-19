@@ -539,7 +539,8 @@ const PACKAGES: &[PackageRow] = &[
     (
         "typescript-language-server",
         &[(Pm::Pacman, "typescript-language-server")],
-        Some("npm install -g typescript typescript-language-server"),
+        // Pinned: the server drives tsserver.js, which TypeScript 7 dropped.
+        Some("npm install -g typescript@6 typescript-language-server"),
     ),
     (
         "bash-language-server",
@@ -1090,6 +1091,12 @@ fn unquote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typescript_installs_at_a_version_its_server_can_use() {
+        let cmd = install_command("typescript-language-server", None).unwrap();
+        assert!(cmd.contains(" typescript@6 "), "{cmd}");
+    }
 
     #[test]
     fn parses_a_full_config() {

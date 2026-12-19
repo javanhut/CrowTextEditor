@@ -40,7 +40,10 @@ pair and `mr([` swaps it for another; both work at every cursor at once.
 
 Search and multi-cursor are the same feature. `/` searches incrementally by
 regex and the match _is_ a selection, so `d`, `c`, and `y` compose with it;
-`n`/`N` walk the matches. `s` puts a selection on **every** match — inside the
+`n`/`N` walk the matches. One press acts on exactly what is highlighted; a
+doubled `dd`, `xx`, `cc` or `yy` means the whole line, also when a search or a
+motion (`w`, `b`, `f`…) has left something highlighted on the way. What you
+select on purpose — `v`, `V`, `miw`, the mouse — is all that either will touch. `s` puts a selection on **every** match — inside the
 current selection if there is one, else the whole buffer — so interactive
 replace-all is just `s foo ⏎ S bar ⎋`, with every edit site visible before you
 type, and `s \d+ ⏎` puts a cursor on every number. A pattern that doesn't
@@ -123,8 +126,14 @@ prose instead of scrolling sideways. `:wrap` turns it off. Trailing
 whitespace is tinted (except on the line you are typing) and cut on write,
 never in markdown, where two trailing spaces are a line break.
 
+The cursor's line has a bold number and, in themes that set their own
+background, a faint tint (`line_bg` in `theme.rs`). `default` and `mono` keep
+to your terminal's colors and go without the tint.
+
 Insert-mode niceties: brackets and quotes auto-close (type `(` and `)`
-appears, retype the closer to step over it, backspace eats an empty pair;
+appears, retype the closer to step over it — also from the line above, once the
+block is written; after code there, only a closer crow added itself gives way —
+backspace eats an empty pair;
 quotes stay single after word characters so `don't` types naturally), and the
 file tree shows Nerd Font icons per file type. Both are options in crow.toml
 (`autoclose`, `icons`); the installer offers JetBrains Mono Nerd Font on
@@ -182,6 +191,26 @@ below the status bar; `gd` jumps to a definition (opening the file if needed);
 identifier, on the trigger characters it advertises (`.` for members, `<` for
 Oxigen's type annotations), and on demand with `C-space`. rust-analyzer is
 wired up by default; any server is one config line.
+
+JavaScript and TypeScript use `typescript-language-server`, which needs a
+TypeScript that still has `tsserver.js`: version 6 or older
+(`npm install -g typescript@6 typescript-language-server`). TypeScript 7 dropped
+it but is a language server itself; to use that instead, point each extension
+you edit at it in crow.toml (`js`, `jsx`, `mjs`, `cjs`, `ts`, `mts`, `tsx`):
+
+```toml
+[lsp]
+js = "tsc --lsp --stdio"
+ts = "tsc --lsp --stdio"
+```
+
+Accepting a completion from another module adds its import too, where the server
+works one out. `:lsp-restart` starts the servers over, for one that crashed or
+missed files changed outside crow.
+
+That server reports errors only when asked, so crow asks: when a file opens,
+when typing pauses, and on `:w`. Servers that send diagnostics by themselves are
+left to it.
 
 The rest of the protocol is wired up too: `gr` lists every reference in a
 picker, `space a` offers the code actions and quick fixes for the selection
@@ -247,6 +276,15 @@ running job intact. `exit` closes it. Output arrives as it happens: the
 shell's reads share the wake channel keys come in on, so the main loop
 sleeps on both and never polls.
 
+The shell starts in the directory crow was started from, and stays where you
+take it. To run the file you are editing from there, let crow type its path:
+`space t`, then `python3 `, then `C-w p`, then Enter. `C-w p` puts the full path
+of the file above at the prompt, quoted if it has spaces or quotes in it, and
+presses nothing: the command is yours to finish. `space p` does the same from
+the file, opening the shell or bringing it back first. A buffer with unsaved
+changes gets a reminder that the shell sees the file on disk; one with no file
+yet has no path to type.
+
 Plus splits (`C-w v/s/w/q`) with independent cursors per window, counts (`3x`,
 `10d`, `5C`), multi-key bindings (`gg`), transaction-based undo/redo with
 sensible grouping, multiple buffers, ex commands, vertical and horizontal
@@ -281,7 +319,7 @@ an emoji ZWJ sequence or a combining stack.
 | `s`                                | select every match within the selection (or buffer)                                                                                                                                                                                         |
 | `"x`                               | use register `x` for the next cut/copy/paste                                                                                                                                                                                                |
 | `d` `x` `c`                        | cut / cut / copy the selection; `S` changes it                                                                                                                                                                                              |
-| `dd` `xx` `cc`                     | cut / cut / copy the whole line, no selection step (`3dd` for three)                                                                                                                                                                        |
+| `dd` `xx` `cc` `yy`                | cut / cut / change / copy the whole line, no selection step (`3dd` for three); `cc` keeps the indent                                                                                                                                        |
 | _(any cut or copy)_                | also goes to the system clipboard, so `Cmd-V` pastes it into other apps                                                                                                                                                                     |
 | `p` `P`                            | paste after / before (linewise if the copy was)                                                                                                                                                                                             |
 | `0` `^` `$`                        | line start / first non-blank / line end                                                                                                                                                                                                     |
@@ -298,6 +336,7 @@ an emoji ZWJ sequence or a combining stack.
 | `u` `C-r`                          | undo / redo                                                                                                                                                                                                                                 |
 | `gn` `gp`                          | next / previous buffer                                                                                                                                                                                                                      |
 | `gd` `gr` `K`                      | goto definition / list references / hover (LSP) |
+| `gi` `gy`                          | goto implementation / the type's definition (LSP); several answers open a picker |
 | `C-o` `C-i`                        | jump back / forward through the jumplist (Tab works as `C-i`) |
 | `]d` `[d`  `]g` `[g`               | next / previous diagnostic, next / previous change since the last seal |
 | `space a` `space R`                | code actions for the selection, rename the symbol everywhere (LSP) |
@@ -322,6 +361,7 @@ an emoji ZWJ sequence or a combining stack.
 | `space f`                          | fuzzy file finder                                                                                                                                                                                                                           |
 | `space d`                          | directory browser picker (Enter descends, Backspace goes up)                                                                                                                                                                                |
 | `space t` `:term`                  | shell in a split below; `C-\ C-n` or `C-w N` for normal mode there, `i` back in, `space t` again hides it                                                                                                                                  |
+| `space p` `C-w p` (from the shell)   | type the file's full path at the shell prompt, quoted, without running anything |
 | `space T`                          | theme picker with live preview                                                                                                                                                                                                              |
 | `:w` `:wa` `:q` `:q!` `:e f` `:42` | ex commands; also `:e!` (reload), `:rename`, `:recover`, `:md`, `:term`, `:theme`, `:help` for the full list                                                                                                                                                                                                                                 |
 | `:%s/pat/repl/g`                   | substitute: `%` = whole buffer (omit for the cursor line), `g` = every match (omit for first per line), `i` = ignore case; pattern is a regex with `\1` groups                                                                              |

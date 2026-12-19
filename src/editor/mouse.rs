@@ -86,6 +86,7 @@ impl Editor {
             return;
         };
         self.completion = None;
+        self.passing = None;
         let insert = self.mode == Mode::Insert;
         let doc = self.doc_mut();
         let origin = if doc.anchor > doc.cursor {

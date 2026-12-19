@@ -61,6 +61,9 @@ pub struct Document {
     pub snippet: Vec<Vec<(usize, usize)>>,
     /// The selections are a snippet placeholder, which typing replaces.
     pub placeholder: bool,
+    /// Where the closers are that autoclose put in during this insert session
+    /// and nobody has typed over since: the ones that are crow's to move.
+    pub auto_closers: Vec<usize>,
     /// The file was at least `config::large_file_bytes()` when opened: it
     /// is edited as plain text, with every per-file extra that costs time
     /// in proportion to its size left off.
@@ -148,6 +151,7 @@ impl Document {
             extra: Vec::new(),
             snippet: Vec::new(),
             placeholder: false,
+            auto_closers: Vec::new(),
             folds: Vec::new(),
             refactor: None,
             large: false,
@@ -762,6 +766,12 @@ impl Document {
             self.folds
                 .retain(|&(h, e)| text.char_to_line(h) < text.char_to_line(e));
         }
+        // One that the edit took out, even to put the same back, is gone.
+        self.auto_closers = std::mem::take(&mut self.auto_closers)
+            .into_iter()
+            .map(|p| (tx.map_pos(p, false), tx.map_pos(p + 1, true)))
+            .filter_map(|(start, end)| (end == start + 1).then_some(start))
+            .collect();
         // Snippet stops grow with what is typed at their edges.
         for (a, c) in self.snippet.iter_mut().flatten() {
             *a = tx.map_pos(*a, true);
@@ -811,6 +821,7 @@ impl Document {
         }
 
         self.dedupe_cursors();
+        self.auto_closers.clear();
         self.modified = self.saved_at != Some(self.history.len());
         self.goal_col = None;
         // Any further edit must not join the group we just undid.
@@ -850,6 +861,7 @@ impl Document {
         }
 
         self.dedupe_cursors();
+        self.auto_closers.clear();
         self.modified = self.saved_at != Some(self.history.len());
         self.goal_col = None;
         self.revision += 1;

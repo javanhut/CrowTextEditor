@@ -60,6 +60,8 @@ commands! {
     add_cursor_above => "add a cursor on the previous line",
     remove_extra_cursors => "keep only the primary cursor",
     goto_definition => "jump to the definition under the cursor (LSP)",
+    goto_implementation => "jump to what implements the trait, interface or method under the cursor (LSP)",
+    goto_type_definition => "jump to the definition of the type of what is under the cursor (LSP)",
     goto_references => "list every reference to the symbol under the cursor (LSP)",
     code_action => "quick fixes and refactors for the selection or line (LSP)",
     rename => "rename the symbol under the cursor across the project (LSP, :rename)",
@@ -128,11 +130,12 @@ commands! {
     delete_selection => "delete the selection, or the character under the cursor",
     change_selection => "delete the selection and insert",
     copy => "copy the selection to the register",
-    copy_line => "copy the current line to the register (cc)",
+    change_line => "change the current line: cut its text, keep its indent, and insert (cc)",
+    copy_line => "copy the current line to the register (yy)",
     paste_after => "paste the register after the cursor",
     paste_before => "paste the register before the cursor",
     delete_char => "delete the character under the cursor",
-    delete_line => "delete the current line into the register (dd, xx)",
+    delete_line => "delete the current line into the register (dd, xx; also right after a motion or a search)",
     delete_to_line_end => "delete to the end of the line",
     join_lines => "join this line with the next",
     move_lines_down => "move the selected lines down one, past the line below (Alt-Down)",
@@ -171,6 +174,7 @@ commands! {
     toggle_fold => "fold the block at the cursor, or open the fold it heads (za)",
     unfold_all => "open every fold in the buffer (zR)",
     markdown_preview => "render this buffer as markdown in a live split (:md)",
+    path_to_terminal => "type this file's path, quoted, at the shell's prompt without running anything",
     terminal => "open a shell in a split below; again to jump to it, or hide it (:term)",
     split_vertical => "split the window side by side",
     split_horizontal => "split the window stacked",
@@ -179,13 +183,15 @@ commands! {
     quit => "close the window, or the editor with the last one",
 }
 
-/// Keys that act on the whole line when pressed twice with nothing selected.
+/// Keys that act on the whole line when pressed twice with nothing selected,
+/// or with only a search match selected.
 /// `handle_key` arms them by character rather than through the keymap, so this
 /// is also where `:help` gets their keys column.
 pub static LINE_OPS: &[(char, &str)] = &[
     ('d', "delete_line"),
     ('x', "delete_line"),
-    ('c', "copy_line"),
+    ('c', "change_line"),
+    ('y', "copy_line"),
 ];
 
 /// The doubled keys bound to `name`, e.g. `"dd  xx"` — empty if it has none.
@@ -232,6 +238,10 @@ pub fn help_lines(keymap: &crate::keymap::KeyTrie) -> Vec<HelpLine> {
             ":install <x>",
             "install the tool for a name or extension (:lsp-install <ext> for servers)",
         ),
+        (
+            ":lsp-restart",
+            "restart the language servers, after a crash or a change they missed",
+        ),
         (":bn  :bp", "next / previous buffer"),
         (":md", "live markdown preview beside the buffer; again to close"),
         (":term", "a shell in a split below; again to jump to it, or hide it"),
@@ -261,6 +271,7 @@ pub fn help_lines(keymap: &crate::keymap::KeyTrie) -> Vec<HelpLine> {
         ("C-\\ C-n  C-w N", "normal mode in the terminal window: j/k, C-u/C-d, gg/G scroll its history"),
         ("i  a", "back into the shell from normal mode"),
         ("C-w h/j/k/l", "straight from the shell: focus the window beside it (C-w : for a command, C-w . sends C-w)"),
+        ("C-w p", "type the path of the file above at the prompt, quoted; <space> p does it from the file. Enter is yours"),
         ("<space> t  :q", "hide the terminal; the shell keeps running, and the next <space> t brings it back"),
         ("exit", "in the shell: closes the terminal for good"),
     ] {
@@ -748,6 +759,32 @@ pub const BLOCK_MOTIONS: &[&str] = &[
     "page_up",
 ];
 
+/// The motions that leave what they crossed selected. On the way somewhere
+/// that is not a choice of text, so a doubled key after one means the line.
+pub const SELECTING_MOTIONS: &[&str] = &[
+    "select_word_next",
+    "select_word_prev",
+    "select_word_end",
+    "select_long_word_next",
+    "select_long_word_prev",
+    "select_long_word_end",
+    "repeat_find",
+];
+
+/// The commands that select on purpose, if only what was selected already.
+pub const SELECTORS: &[&str] = &[
+    "select_all",
+    "select_line",
+    "select_inside",
+    "select_around",
+    "select_matches",
+    "flip_selections",
+    "expand_selection",
+    "extend_mode",
+    "visual_line",
+    "block_mode",
+];
+
 fn add_cursor_below(editor: &mut Editor) {
     add_cursor(editor, 1);
 }
@@ -881,20 +918,25 @@ fn goto_definition(editor: &mut Editor) {
     lsp_position_request(editor, "definition", "textDocument/definition");
 }
 
+fn goto_implementation(editor: &mut Editor) {
+    lsp_position_request(editor, "implementation", "textDocument/implementation");
+}
+
+fn goto_type_definition(editor: &mut Editor) {
+    lsp_position_request(editor, "type definition", "textDocument/typeDefinition");
+}
+
 fn hover(editor: &mut Editor) {
     lsp_position_request(editor, "hover", "textDocument/hover");
 }
 
 fn lsp_position_request(editor: &mut Editor, tag: &'static str, method: &str) {
-    let Some(path) = editor.doc().path.clone() else {
-        editor.set_status("buffer has no file");
-        return;
-    };
-    let (line, col) = editor.doc().cursor_line_col();
-    let utf16_col = position::char_to_utf16(editor.doc().line(line), col);
-    match editor.current_client() {
-        Some(lsp) => lsp.request_position(tag, method, &path, line, utf16_col),
-        None => editor.set_status("language server not running"),
+    match editor.position_params() {
+        // Synced first: an edit made just now moves what is under the cursor.
+        Some(params) => {
+            editor.lsp_request(method, params, tag);
+        }
+        None => editor.set_status("buffer has no file"),
     }
 }
 
@@ -1117,6 +1159,7 @@ fn search_selection(editor: &mut Editor) {
         doc.anchor = p;
         doc.cursor = e;
         doc.goal_col = None;
+        editor.mark_passing(p);
     }
 }
 
@@ -1148,6 +1191,7 @@ fn search_step(editor: &mut Editor, forward: bool) {
             doc.anchor = p;
             doc.cursor = e;
             doc.goal_col = None;
+            editor.mark_passing(p);
         }
         None => {
             let q = editor.last_search.clone();
@@ -1352,7 +1396,9 @@ pub(crate) fn change_lines(editor: &mut Editor) {
     let replacement = format!("{indent}{}", if newline { "\n" } else { "" });
     let selected = doc.text.slice(from..to).to_string();
     let tx = Transaction::change(&doc.text, [(from, to, Some(replacement))]);
-    push_register(editor, &selected);
+    if !selected.is_empty() {
+        push_register(editor, &selected);
+    }
     editor.extend = false;
     editor.doc_mut().apply(tx, from + indent.chars().count());
     editor.set_mode(Mode::Insert);
@@ -1373,7 +1419,21 @@ fn copy(editor: &mut Editor) {
     editor.set_status(format!("copied {} chars", to - from));
 }
 
-/// `cc` — the whole line into the register, cursor left where it was.
+/// `cc` — retype the line, or `count` of them as one.
+fn change_line(editor: &mut Editor) {
+    let count = editor.take_count();
+    let doc = editor.doc_mut();
+    let line = doc.cursor_line();
+    doc.anchor = doc.line_start(line);
+    doc.cursor = if line + count < doc.line_count() {
+        doc.line_start(line + count)
+    } else {
+        doc.text.len_chars()
+    };
+    change_lines(editor);
+}
+
+/// `yy` — the whole line into the register, cursor left where it was.
 fn copy_line(editor: &mut Editor) {
     let at = editor.doc().cursor;
     select_line(editor);
@@ -1670,7 +1730,7 @@ fn append_at_line_end(editor: &mut Editor) {
 }
 
 /// Leading whitespace of a line, copied so new lines keep the indent.
-fn indent_of(doc: &Document, line: usize) -> String {
+pub(crate) fn indent_of(doc: &Document, line: usize) -> String {
     let slice = doc.line(line);
     let len = doc.line_len(line);
     let mut out = String::new();
@@ -2356,6 +2416,10 @@ fn markdown_preview(editor: &mut Editor) {
     editor.toggle_preview();
 }
 
+fn path_to_terminal(editor: &mut Editor) {
+    editor.path_to_terminal();
+}
+
 fn terminal(editor: &mut Editor) {
     editor.toggle_terminal();
 }
@@ -2854,12 +2918,12 @@ v10
 
     #[test]
     fn a_second_copy_replaces_the_register() {
-        // cc takes the line with its newline; on the last line there is none.
+        // yy takes the line with its newline; on the last line there is none.
         let mut editor = editor_with("abc\ndef");
-        press(&mut editor, "cc");
+        press(&mut editor, "yy");
         assert_eq!(editor.register, "abc\n");
-        assert_eq!(editor.doc().cursor, 0); // cc leaves the cursor alone
-        press(&mut editor, "j cc");
+        assert_eq!(editor.doc().cursor, 0); // yy leaves the cursor alone
+        press(&mut editor, "j yy");
         assert_eq!(editor.register, "def");
         assert_eq!(editor.status, "copied 3 chars");
         // And a selection copy replaces it in turn.
@@ -2899,7 +2963,8 @@ v10
                 .unwrap()
         };
         assert_eq!(keys("delete_line"), "dd  xx");
-        assert_eq!(keys("copy_line"), "cc");
+        assert_eq!(keys("change_line"), "cc");
+        assert_eq!(keys("copy_line"), "yy");
         assert_eq!(keys("visual_line"), "V");
         assert_eq!(keys("copy"), "c");
     }
@@ -2912,7 +2977,7 @@ v10
     #[ignore]
     fn system_clipboard_gets_what_was_copied() {
         let mut editor = editor_with("hello\nworld");
-        press(&mut editor, "cc");
+        press(&mut editor, "yy");
         let out = std::process::Command::new("pbpaste").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
         // A named register stays inside crow.

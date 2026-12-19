@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// The most completions worth keeping; past it, typing more asks again.
+const MAX_COMPLETIONS: usize = 500;
+
 impl Editor {
     // ---- lsp ---------------------------------------------------------------
 
@@ -66,6 +69,17 @@ impl Editor {
         }
     }
 
+    /// Start every server over, on the next tick: the way out when one has
+    /// crashed, or missed something that changed outside crow.
+    pub(crate) fn restart_lsps(&mut self) {
+        self.shutdown_lsps();
+        self.lsp_failed.clear();
+        self.diagnostics.clear();
+        for doc in &mut self.documents {
+            doc.decorated = None;
+        }
+    }
+
     /// Called from the main loop between keystrokes: keep the server in sync
     /// with edited buffers and apply anything it sent back.
     /// Drains language-server messages. Returns true when anything on screen
@@ -85,6 +99,12 @@ impl Editor {
             self.request_signature();
         }
         self.request_decorations();
+        // After the sync, so an answer is about the text as it is now.
+        if self.last_key_at.elapsed() >= std::time::Duration::from_millis(120) {
+            for lsp in &mut self.lsps {
+                lsp.pull_diagnostics();
+            }
+        }
         if let Some(tag) = self.lsp_completion_pending.take() {
             if self.mode == Mode::Insert {
                 if let Some(path) = self.doc().path.clone() {
@@ -120,21 +140,18 @@ impl Editor {
         let changed = !events.is_empty();
         for event in events {
             match event {
-                lsp::Event::Definition(path, line, col) => self.jump_to(path, line, col),
+                lsp::Event::Locations(what, locs) => self.show_locations(what, locs),
                 lsp::Event::Hover(text) => self.open_hover(&text),
                 lsp::Event::Status(text) => self.set_status(text),
                 lsp::Event::Diagnostics(path, diags) => {
                     self.diagnostics.insert(path, diags);
                 }
                 lsp::Event::Completions(items, typed) => self.show_completions(items, typed),
-                lsp::Event::CompletionResolved(label, info) => {
-                    if let Some(c) = self.completion.as_mut() {
-                        if !info.is_empty() {
-                            c.docs.insert(label, info);
-                        }
-                    }
+                lsp::Event::CompletionResolved(item) => self.completion_resolved(item),
+                lsp::Event::CompletionAccepted(item) => {
+                    let edits = item["additionalTextEdits"].as_array();
+                    self.apply_accepted(edits.map_or(&[], Vec::as_slice));
                 }
-                lsp::Event::References(locs) => self.show_references(locs),
                 lsp::Event::ApplyEdit(edit) => {
                     let (n, refused) = self.apply_workspace_edit(&edit);
                     self.set_status(format!(
@@ -203,32 +220,37 @@ impl Editor {
 
     /// `typed` marks the list crow asked for on its own while an identifier
     /// was being typed, rather than one the user asked for.
-    pub(crate) fn show_completions(
-        &mut self,
-        items: Vec<(String, String, String, bool)>,
-        typed: bool,
-    ) {
+    pub(crate) fn show_completions(&mut self, result: serde_json::Value, typed: bool) {
         if self.mode != Mode::Insert {
             return; // the answer arrived after insert mode ended
         }
-        let prefix = self.word_prefix();
-        let lower = prefix.to_lowercase();
-        let mut docs = std::collections::HashMap::new();
-        let mut snippets = std::collections::HashSet::new();
-        let mut items: Vec<(String, String)> = items
-            .into_iter()
-            .filter(|(label, ..)| label.to_lowercase().starts_with(&lower))
-            .map(|(label, text, info, snippet)| {
-                if !info.is_empty() {
-                    docs.insert(label.clone(), info);
-                }
-                if snippet {
-                    snippets.insert(label.clone());
-                }
-                (label, text)
-            })
-            .collect();
-        items.truncate(50);
+        let (offered, mut incomplete) = lsp::completion_items(result);
+        let doc = self.doc();
+        let (line, col) = doc.cursor_line_col();
+        let word = self.word_prefix().chars().count();
+        // What an item replaces, which is for the server to say: a CSS
+        // property has hyphens in it. Nearly always the same for all.
+        let typed_of = |item: &serde_json::Value| {
+            lsp::completion_start(item)
+                .filter(|start| start.0 == line)
+                .map(|start| crate::position::utf16_to_char(doc.line(line), start.1))
+                .filter(|&start| start <= col)
+                .map_or(word, |start| col - start)
+        };
+        let mut last = (word, self.typed_text(word).to_lowercase());
+        let mut items: Vec<lsp::Candidate> = Vec::new();
+        for item in offered {
+            let n = typed_of(&item);
+            if n != last.0 {
+                last = (n, self.typed_text(n).to_lowercase());
+            }
+            items.extend(lsp::Candidate::offered(item, &last.1));
+        }
+        lsp::sort_candidates(&mut items);
+        if items.len() > MAX_COMPLETIONS {
+            items.truncate(MAX_COMPLETIONS);
+            incomplete = true;
+        }
         if items.is_empty() {
             // An unasked-for list that no longer matches what has been typed
             // since must not close the popup that is up, nor say anything.
@@ -238,16 +260,20 @@ impl Editor {
             }
             return;
         }
+        // A fuller list for the menu already up: stay where the user was.
+        let up = self.completion.as_ref().filter(|c| c.navigated);
+        let selected = up
+            .and_then(|c| c.items.get(c.selected))
+            .and_then(|at| items.iter().position(|i| i.label == at.label))
+            .unwrap_or(0);
         self.completion = Some(Completion {
             items,
-            selected: 0,
-            prefix,
+            selected,
             // Asked for (C-space, or a `.`/`<`/`::` trigger): the list is the
             // point, so Enter accepts. Offered while typing: Enter stays
             // Enter and Tab accepts, like the buffer-word popup it replaced.
-            navigated: !typed,
-            docs,
-            snippets,
+            navigated: !typed || up.is_some(),
+            incomplete,
         });
         // Docs for the item highlighted on open, if the server defers them.
         self.maybe_resolve_completion();
@@ -270,6 +296,20 @@ impl Editor {
                 .is_some_and(|lsp| lsp.triggers_signature(c))
         {
             self.lsp_signature_pending = true;
+        }
+
+        // The closer autoclose put on a line below is stepped onto as well.
+        // What is blank before it goes, so the text ends up as if the typed
+        // one had been kept and the automatic one had never been there.
+        if crate::config::autoclose() && self.doc().extra.is_empty() {
+            if let Some((from, to, closer)) = closer_below(self.doc_mut(), c) {
+                let doc = self.doc_mut();
+                doc.delete_range(from, to);
+                doc.cursor = closer - (to - from) + 1;
+                doc.auto_closers.retain(|&p| p + 1 != doc.cursor);
+                doc.anchor = doc.cursor;
+                return;
+            }
         }
 
         // A closer typed on a whitespace-only line dedents it one level first.
@@ -304,6 +344,8 @@ impl Editor {
             if matches!(c, ')' | ']' | '}' | '"' | '\'') && all_on_closer {
                 let doc = self.doc_mut();
                 let len = doc.text.len_chars();
+                // Typed over, it is the user's own.
+                doc.auto_closers.retain(|&p| p != doc.cursor);
                 doc.cursor = (doc.cursor + 1).min(len);
                 doc.anchor = doc.cursor;
                 for (a, cur) in &mut doc.extra {
@@ -332,6 +374,9 @@ impl Editor {
                 let doc = self.doc_mut();
                 doc.cursor = doc.cursor.saturating_sub(1);
                 doc.anchor = doc.cursor;
+                if doc.extra.is_empty() {
+                    doc.auto_closers.push(doc.cursor);
+                }
                 for (a, cur) in &mut doc.extra {
                     *cur = cur.saturating_sub(1);
                     *a = *cur;
@@ -400,13 +445,15 @@ impl Editor {
         }
         let items = self.buffer_words(&prefix);
         if !items.is_empty() {
+            let typed = prefix.chars().count();
             self.completion = Some(Completion {
-                items,
+                items: items
+                    .into_iter()
+                    .map(|word| lsp::Candidate::plain(word, typed))
+                    .collect(),
                 selected: 0,
-                prefix,
                 navigated: false,
-                docs: std::collections::HashMap::new(),
-                snippets: std::collections::HashSet::new(),
+                incomplete: true, // a server, if there is one, knows more
             });
         }
     }
@@ -414,7 +461,7 @@ impl Editor {
     /// Words from all open buffers matching `prefix`, excluding the prefix
     /// itself. ponytail: a full scan per popup; a word index maintained on
     /// edit when huge buffers itch.
-    pub(crate) fn buffer_words(&self, prefix: &str) -> Vec<(String, String)> {
+    pub(crate) fn buffer_words(&self, prefix: &str) -> Vec<String> {
         let lower = prefix.to_lowercase();
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -430,7 +477,7 @@ impl Editor {
                     && word != prefix
                     && seen.insert(word.clone())
                 {
-                    out.push((word.clone(), word.clone()));
+                    out.push(word.clone());
                 }
                 word.clear();
             }
@@ -473,7 +520,7 @@ impl Editor {
             None => dir.to_string(),
         };
         let lower = prefix.to_lowercase();
-        let mut items: Vec<(String, String)> = std::fs::read_dir(format!("{dir}/"))
+        let mut items: Vec<String> = std::fs::read_dir(format!("{dir}/"))
             .ok()?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -488,18 +535,20 @@ impl Editor {
                 if entry.file_type().ok()?.is_dir() {
                     name.push('/');
                 }
-                Some((name.clone(), name))
+                Some(name)
             })
             .collect();
         items.sort();
         items.truncate(50);
+        let typed = prefix.chars().count();
         (!items.is_empty()).then(|| Completion {
-            items,
+            items: items
+                .into_iter()
+                .map(|name| lsp::Candidate::plain(name, typed))
+                .collect(),
             selected: 0,
-            prefix: prefix.to_string(),
             navigated: false,
-            docs: std::collections::HashMap::new(),
-            snippets: std::collections::HashSet::new(),
+            incomplete: false,
         })
     }
 
@@ -603,6 +652,74 @@ impl Editor {
     }
 }
 
+/// The bracket `c` that is the next thing below the cursor and already closes
+/// the block the cursor is in, and the blank stretch to take out to reach it.
+///
+/// On a blank line any such bracket will do: the text comes out as typed.
+/// After code the bracket has to move up to the cursor, so only one that crow
+/// itself put there does, and not into a comment or a string.
+///
+/// That the two brackets pair up is not enough: with a closer missing, the
+/// inner block pairs with the outer one's. Their lines being indented alike
+/// is what tells a finished block from one still waiting for its closer.
+fn closer_below(doc: &mut Document, c: char) -> Option<(usize, usize, usize)> {
+    if !matches!(c, ')' | ']' | '}') {
+        return None;
+    }
+    let blank = doc
+        .text
+        .chars_at(doc.cursor)
+        .take_while(|ch| ch.is_whitespace())
+        .count();
+    let closer = doc.cursor + blank;
+    if doc.text.get_char(closer) != Some(c) {
+        return None;
+    }
+    let opener = crate::position::matching_bracket(doc.text.slice(..), closer)?;
+    let indent = |pos| commands::indent_of(doc, doc.text.char_to_line(pos));
+    if indent(opener) != indent(closer) {
+        return None;
+    }
+    let line = doc.cursor_line();
+    if doc.line(line).chars().all(char::is_whitespace) {
+        let to = doc.line_start(doc.text.char_to_line(closer));
+        return Some((doc.line_start(line), to, closer));
+    }
+    let own = doc.auto_closers.contains(&closer);
+    (own && in_code(doc, closer)).then_some((doc.cursor, closer, closer))
+}
+
+/// The cursor is in the code of the block that `closer` ends, and not in a
+/// comment or a string there. Counts as no when that can't be told: crow has
+/// no grammar for the language, or the block doesn't parse, as with a comment
+/// or a string still to be ended.
+fn in_code(doc: &mut Document, closer: usize) -> bool {
+    doc.settle_syntax();
+    let cursor = doc.text.char_to_byte(doc.cursor);
+    let before = doc.text.char_to_byte(doc.cursor.saturating_sub(1));
+    let closer = doc.text.char_to_byte(closer);
+    let Some(tree) = doc.syntax.as_ref().and_then(|s| s.tree.as_ref()) else {
+        return false;
+    };
+    let root = tree.root_node();
+    let block = root
+        .descendant_for_byte_range(closer, closer + 1)
+        .filter(|n| n.start_byte() == closer && n.end_byte() == closer + 1)
+        .and_then(|n| n.parent());
+    if block.is_none_or(|b| b.has_error() || b.start_byte() > before) {
+        return false;
+    }
+    let mut node = root.descendant_for_byte_range(before, before);
+    while let Some(n) = node {
+        let kind = n.kind();
+        if kind.contains("comment") || (kind.contains("string") && n.end_byte() > cursor) {
+            return false;
+        }
+        node = n.parent();
+    }
+    true
+}
+
 /// The project a file belongs to: the nearest directory above it holding a
 /// project marker, else the launch directory. Servers index from here, so
 /// starting crow outside the project still finds its definitions.
@@ -622,6 +739,67 @@ pub(super) fn project_root(file: &Path) -> PathBuf {
         .find(|dir| MARKERS.iter().any(|m| dir.join(m).exists()))
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use crate::editor::{tests::press, Editor};
+    use std::time::{Duration, Instant};
+
+    /// Reports an error while the text says `nope`, and only when asked.
+    const SERVER: &str = r#"
+reply() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+bad=
+while IFS= read -r line; do
+  case $line in Content-Length:*) ;; *) continue ;; esac
+  n=$(printf %s "${line#*:}" | tr -cd 0-9)
+  IFS= read -r line
+  body=$(dd bs=1 count="$n" 2>/dev/null)
+  id=$(printf %s "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case $body in
+    *'"method":"initialize"'*)
+      reply '{"id":'"$id"',"result":{"capabilities":{"textDocumentSync":1,"diagnosticProvider":{}}}}' ;;
+    *'"method":"textDocument/did'*)
+      case $body in
+        *nope*) bad='{"range":{"start":{"line":0,"character":0}},"severity":1,"message":"no nope"}' ;;
+        *) bad= ;;
+      esac ;;
+    *'"method":"textDocument/diagnostic"'*)
+      reply '{"id":'"$id"',"result":{"kind":"full","items":['"$bad"']}}' ;;
+    *'"method":"exit"'*) exit ;;
+  esac
+done
+"#;
+
+    #[test]
+    fn errors_a_server_must_be_asked_for_follow_the_text() {
+        let dir = std::env::temp_dir().join(format!("crow-pull-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (script, file) = (dir.join("server.sh"), dir.join("a.pulltest"));
+        std::fs::write(&script, SERVER).unwrap();
+        std::fs::write(&file, "nope\n").unwrap();
+        let config = crate::config::Config {
+            lsp: vec![("pulltest".into(), format!("sh {}", script.display()))],
+            ..Default::default()
+        };
+        let mut editor = Editor::new(vec![file.clone()], (80, 24), &config).unwrap();
+        let key = file.canonicalize().unwrap();
+        let mut wait_for = |keys: &str, want: usize| {
+            press(&mut editor, keys);
+            editor.last_key_at = Instant::now() - Duration::from_secs(1); // a pause
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while editor.diagnostics.get(&key).map(Vec::len) != Some(want) {
+                assert!(Instant::now() < deadline, "{keys:?}: never {want} errors");
+                editor.lsp_tick();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for("", 1);
+        wait_for("dd", 0);
+        wait_for("u", 1);
+        editor.shutdown_lsps();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

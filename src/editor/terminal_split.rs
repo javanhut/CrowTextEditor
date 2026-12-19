@@ -68,6 +68,43 @@ impl Editor {
         self.sync_focus_mode();
     }
 
+    /// `space p`, or `C-w p` from the shell: type the file's path at the
+    /// prompt, as one word. Enter is left to the user, and the shell to its
+    /// own directory — which is why the path is absolute.
+    pub fn path_to_terminal(&mut self) {
+        // The shell's window remembers the buffer it was split from, not the
+        // one the window above has moved on to since.
+        let idx = self
+            .terminal_focused()
+            .then_some(self.text_win)
+            .and_then(|win| self.layout.find(win))
+            .map_or(self.current, |w| w.doc);
+        let doc = &self.documents[idx.min(self.documents.len() - 1)];
+        let Some(path) = &doc.path else {
+            self.set_status("buffer has no file — :w <path> gives it one");
+            return;
+        };
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        let Some(word) = path.to_str().and_then(shell_word) else {
+            self.set_status("the path has control characters in it — not typed");
+            return;
+        };
+        let status = if doc.modified || !path.exists() {
+            "path typed — the buffer is not saved, and the shell sees only the disk"
+        } else {
+            "path typed — nothing runs until you press Enter"
+        };
+        if !self.terminal_focused() {
+            self.toggle_terminal();
+        }
+        let Some(t) = self.terminal.as_mut() else {
+            return; // no shell to be had, and the status says why
+        };
+        t.type_text(&word);
+        self.mode = Mode::Terminal;
+        self.set_status(status);
+    }
+
     /// Take the terminal's window down without touching the shell.
     pub(crate) fn hide_terminal(&mut self) {
         let Some(win) = self.terminal_win() else {
@@ -134,7 +171,7 @@ impl Editor {
     /// Notice a shell that has exited. True when something changed.
     pub fn terminal_tick(&mut self) -> bool {
         let Some(code) = self.terminal.as_mut().and_then(Terminal::poll_exit) else {
-            return false;
+            return self.terminal.as_mut().is_some_and(Terminal::type_held);
         };
         self.close_terminal();
         match self.terminal_install.take() {
@@ -340,10 +377,57 @@ impl Editor {
             "quit" | "terminal" | "normal_mode" | "focus_left" | "focus_right" | "focus_up"
             | "focus_down" | "next_window" | "split_vertical" | "split_horizontal"
             | "command_mode" | "command_palette" | "find_files" | "grep_text" | "recent_files"
-            | "file_explorer" | "tree_toggle" | "toggle_hidden" | "theme_picker" => {
-                (command.func)(self)
-            }
+            | "file_explorer" | "tree_toggle" | "toggle_hidden" | "theme_picker"
+            | "path_to_terminal" => (command.func)(self),
             _ => {}
+        }
+    }
+}
+
+/// `path` as one word of shell input: as it is when nothing in it is special,
+/// else quoted the way sh, bash, zsh, fish and ravenshell agree on. In one
+/// pair of quotes if at all possible — `"it's"` — as ravenshell can misread a
+/// word put together from several. `None` with a control character in it: to a
+/// prompt those are keys, and a newline is Enter.
+fn shell_word(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    let plain = |c: char| c.is_alphanumeric() || "/._-+,@%".contains(c);
+    Some(if path.chars().all(plain) {
+        path.to_string()
+    } else if path.contains('\'') && !path.contains(['"', '$', '`', '\\', '!']) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', r#"'"'"'"#))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_word;
+
+    #[test]
+    fn a_quoted_path_is_one_word_to_the_shell() {
+        assert_eq!(shell_word("/a/b-c_1.js").unwrap(), "/a/b-c_1.js");
+        assert_eq!(shell_word("/a b/it's.js").unwrap(), "\"/a b/it's.js\"");
+        assert_eq!(shell_word("/a \"b\".js").unwrap(), "'/a \"b\".js'");
+        for path in [
+            "/a b/c.js",
+            "/it's/'q'.js",
+            "/a/\"d\".js",
+            "/a/$HOME `id` $(id);&|*?[x]{a,b}~#!\\.js",
+            "/é/ü x.js",
+        ] {
+            let word = shell_word(path).unwrap();
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("printf '<%s>' {word}")])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{path}>"));
+        }
+        for path in ["/a\nb", "/a\tb", "/a\x1bb", "/a\rb"] {
+            assert_eq!(shell_word(path), None);
         }
     }
 }

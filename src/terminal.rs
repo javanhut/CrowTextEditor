@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::keymap::{Key, KeyCode};
 use crate::vt::Screen;
@@ -42,7 +42,20 @@ pub struct Terminal {
     master: File,
     child: Child,
     stop: Arc<AtomicBool>,
+    /// When it was started, until its prompt is up.
+    starting: Option<Instant>,
+    /// When it last wrote anything.
+    heard: Instant,
+    /// Text to type once the prompt is up.
+    held: String,
 }
+
+/// How long a new shell gets to put its prompt up. One with no line editor
+/// never shows that it has, and loses nothing typed early either.
+const STARTUP: Duration = Duration::from_millis(1500);
+
+/// How long it has been quiet for when the prompt is up, not being drawn.
+const SETTLED: Duration = Duration::from_millis(100);
 
 impl Terminal {
     /// Start `program` on a fresh pty of the given size. Output arrives on
@@ -100,6 +113,9 @@ impl Terminal {
             master,
             child,
             stop,
+            starting: Some(Instant::now()),
+            heard: Instant::now(),
+            held: String::new(),
         })
     }
 
@@ -120,6 +136,7 @@ impl Terminal {
 
     /// Interpret a chunk of output, answering any queries in it.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.heard = Instant::now();
         let mut reply = Vec::new();
         self.screen.feed(bytes, &mut reply);
         if !reply.is_empty() {
@@ -147,6 +164,41 @@ impl Terminal {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
             Ok(None) => None,
             Err(_) => Some(-1),
+        }
+    }
+
+    /// Type `text` at the prompt, waiting for a new shell to have one. Keys
+    /// that come before it can get lost: ravenshell starts by asking where
+    /// the cursor is, and drops what arrives along with the answer.
+    pub fn type_text(&mut self, text: &str) {
+        self.held.push_str(text);
+        self.type_held();
+    }
+
+    /// Type what is being held, if the shell is ready. True if it was typed.
+    pub fn type_held(&mut self) -> bool {
+        if self.held.is_empty() {
+            return false;
+        }
+        if let Some(at) = self.starting {
+            let up = self.reads_keys() && self.heard.elapsed() >= SETTLED;
+            if !up && at.elapsed() < STARTUP {
+                return false;
+            }
+            self.starting = None;
+        }
+        let text = std::mem::take(&mut self.held);
+        self.paste(&text);
+        true
+    }
+
+    /// Something has taken the tty out of line mode, as a prompt with a line
+    /// editor does.
+    fn reads_keys(&self) -> bool {
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        unsafe {
+            libc::tcgetattr(self.master.as_raw_fd(), mode.as_mut_ptr()) == 0
+                && mode.assume_init().c_lflag & libc::ICANON == 0
         }
     }
 

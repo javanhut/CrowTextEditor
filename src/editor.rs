@@ -96,19 +96,23 @@ pub enum TreeInput {
 
 /// An active completion menu, shown while in insert mode.
 pub struct Completion {
-    /// (label, insert text) pairs, already filtered to the typed prefix.
-    pub items: Vec<(String, String)>,
+    /// Already filtered to what has been typed.
+    pub items: Vec<lsp::Candidate>,
     pub selected: usize,
-    /// The word before the cursor when the menu appeared.
-    pub prefix: String,
     /// The user has stepped into the list (Tab/S-Tab/arrows). Until then a
     /// menu that popped up on its own highlights nothing and Enter stays a
     /// newline, so typing is never hijacked; LSP menus start navigated.
     pub navigated: bool,
-    /// Signature + docs per label, for the side panel (LSP menus only).
-    pub docs: std::collections::HashMap<String, String>,
-    /// Labels whose insert text is LSP snippet syntax.
-    pub snippets: std::collections::HashSet<String>,
+    /// There is more than this: ask the server again as typing goes on.
+    pub incomplete: bool,
+}
+
+/// A completion just accepted, whose other edits may still be on their way.
+struct Accepted {
+    /// The buffer, its text before, and where the completion begins in it.
+    doc: usize,
+    before: ropey::Rope,
+    start: usize,
 }
 
 /// The live markdown preview: the window showing it and the rows currently
@@ -374,7 +378,8 @@ impl Default for Keymaps {
         normal.bind_default("s", "select_matches");
         normal.bind_default("n", "search_next");
         normal.bind_default("N", "search_prev");
-        // d/x cut, c copies; doubled (dd, xx, cc) they act on the whole line.
+        // d/x cut, c/y copy; doubled they act on the whole line, where dd/xx
+        // cut, yy copies and cc changes it.
         normal.bind_default("d", "delete_selection");
         normal.bind_default("x", "delete_selection");
         normal.bind_default("<del>", "delete_selection");
@@ -443,6 +448,8 @@ impl Default for Keymaps {
         normal.bind_default("gp", "prev_buffer");
         normal.bind_default("gd", "goto_definition");
         normal.bind_default("gr", "goto_references");
+        normal.bind_default("gi", "goto_implementation");
+        normal.bind_default("gy", "goto_type_definition");
         normal.bind_default("K", "hover");
         normal.bind_default("<space> a", "code_action");
         normal.bind_default("<space> R", "rename");
@@ -475,6 +482,8 @@ impl Default for Keymaps {
         normal.bind_default("C-w l", "focus_right");
         normal.bind_default("<space> d", "file_explorer");
         normal.bind_default("<space> t", "terminal");
+        normal.bind_default("<space> p", "path_to_terminal");
+        normal.bind_default("C-w p", "path_to_terminal");
         normal.bind_default("<space> T", "theme_picker");
         normal.bind_default("<space> m", "markdown_preview");
         normal.bind_default("gc", "toggle_comment");
@@ -540,12 +549,31 @@ fn keymaps_from(config: &crate::config::Config) -> (Keymaps, Vec<String>) {
     (keymaps, bad_binds)
 }
 
+/// A buffer, its revision, and its primary selection as (anchor, cursor):
+/// equal only while nothing has been edited, moved or switched.
+type Spot = (usize, u64, usize, usize);
+
+/// A `d`, `x` or `c` that acted on a search match, remembered for one key.
+struct MatchOp {
+    key: Key,
+    count: usize,
+    register: Option<char>,
+    /// Where the match began.
+    start: usize,
+    /// The press changed the buffer, so doubling it has to undo that.
+    edits: bool,
+    /// How the press left things; anything else since, and it is too late.
+    after: Spot,
+}
+
 pub struct Editor {
     pub documents: Vec<Document>,
     pub current: usize,
     pub layout: Layout,
     /// Id of the focused window (a leaf of `layout`).
     pub focused: usize,
+    /// The last window left that wasn't the shell: whose file `C-w p` means.
+    text_win: usize,
     next_window_id: usize,
     pub mode: Mode,
     /// Keys received so far that form a prefix of some binding.
@@ -635,6 +663,8 @@ pub struct Editor {
     pub picker: Option<crate::picker::Picker>,
     /// The active completion menu, if any (mode == Insert).
     pub completion: Option<Completion>,
+    /// The completion last accepted, until its edits are in.
+    accepted: Option<Accepted>,
     /// Scroll offset of the `:help` window; None when closed.
     pub help_scroll: Option<usize>,
     /// Highlighted row of the `:` suggestion dropdown; None until Tab/arrows.
@@ -673,6 +703,12 @@ pub struct Editor {
     /// A bare `d`, `x` or `c` was pressed (with its count): pressing the same
     /// key again runs that key's line op.
     pub pending_line_op: Option<(char, usize)>,
+    /// The selection a search step or a motion made on its way somewhere, and
+    /// where `dd` on it finds the line it means.
+    passing: Option<(Spot, usize)>,
+    /// `d`, `x` or `c` just acted on a search match: the same key right
+    /// after means the match's whole line instead.
+    match_op: Option<MatchOp>,
     /// The hover docs popup: its lines and scroll offset (K to open).
     pub hover: Option<(Vec<String>, usize)>,
     /// Signature help owed to the server on the next tick.
@@ -767,6 +803,7 @@ impl Editor {
                 view_col: 0,
             }),
             focused: 0,
+            text_win: 0,
             next_window_id: 1,
             mode: Mode::Normal,
             pending: Vec::new(),
@@ -810,6 +847,7 @@ impl Editor {
             preview: None,
             picker: None,
             completion: None,
+            accepted: None,
             help_scroll: None,
             command_suggest: None,
             history_browse: None,
@@ -831,6 +869,8 @@ impl Editor {
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now),
             pending_line_op: None,
+            passing: None,
+            match_op: None,
             hover: None,
             lsp_signature_pending: false,
             signature: None,
@@ -994,6 +1034,9 @@ impl Editor {
 
     /// Stash the live view state into the focused window before focus moves.
     fn save_focus_state(&mut self) {
+        if !self.terminal_focused() {
+            self.text_win = self.focused;
+        }
         let current = self.current;
         let doc = &self.documents[current];
         let snap = (
@@ -1242,6 +1285,7 @@ impl Editor {
             let doc = self.doc_mut();
             doc.snippet.clear();
             doc.placeholder = false;
+            doc.auto_closers.clear();
             // A typing burst becomes one undo step.
             doc.commit_undo_group();
             // vi convention: the cursor steps back off the insertion point.
@@ -1258,7 +1302,7 @@ impl Editor {
     // ---- key handling ------------------------------------------------------
 
     /// The command a doubled key runs on the current line: `dd`/`xx` cut it,
-    /// `cc` copies it.
+    /// `cc` changes it, `yy` copies it.
     fn line_op(c: char) -> Option<&'static str> {
         commands::LINE_OPS
             .iter()
@@ -1328,7 +1372,7 @@ impl Editor {
             return;
         }
 
-        // A bare `d`, `x` or `c` is waiting: pressing it again acts on the
+        // A bare `d`, `x`, `c` or `y` is waiting: pressing it again acts on the
         // whole line; any other key cancels and is handled normally.
         if let Some((armed, count)) = self.pending_line_op.take() {
             if self.mode == Mode::Normal
@@ -1336,14 +1380,14 @@ impl Editor {
                 && !key.alt
                 && key.code == KeyCode::Char(armed)
             {
-                self.count = Some(count);
-                self.register_fresh = true;
-                (commands::find(Self::line_op(armed).unwrap()).unwrap().func)(self);
-                let doc = self.doc_mut();
-                doc.anchor = doc.cursor;
-                doc.commit_undo_group();
-                self.count = None;
-                self.active_register = None; // the `"a` prefix was for this op
+                self.run_line_op(armed, count);
+                return;
+            }
+        }
+
+        if let Some(op) = self.match_op.take() {
+            if key == op.key && self.mode == Mode::Normal && self.spot() == op.after {
+                self.double_match_op(op);
                 return;
             }
         }
@@ -1434,11 +1478,11 @@ impl Editor {
             }
         }
 
-        // A bare d/x/c with nothing selected arms the doubled line op instead
-        // of eating a character, so dd/xx/cc are two keystrokes with no
+        // A bare d/x/c/y with nothing selected arms the doubled line op instead
+        // of eating a character, so dd/xx/cc/yy are two keystrokes with no
         // selection step. With extra cursors it falls through and each cursor
         // acts on its own char.
-        // ponytail: keyed by character, so rebinding d/x/c in config leaves
+        // ponytail: keyed by character, so rebinding d/x/c/y in config leaves
         // the doubles where they are. Move them here too if that ever bites.
         if self.mode == Mode::Normal
             && !self.extend
@@ -1474,6 +1518,10 @@ impl Editor {
                 self.pending.clear();
                 self.keep_selection = false;
                 self.register_fresh = true;
+                let match_op = self.match_op_for(key, command.name);
+                if commands::SELECTORS.contains(&command.name) {
+                    self.passing = None; // chosen now, whatever it was before
+                }
                 // A motion in block mode moves the rectangle's corner, alone;
                 // anything else is what the block was built for, and runs on
                 // its selections like on any others.
@@ -1540,12 +1588,19 @@ impl Editor {
                 if stretching {
                     self.block_stretch();
                 }
+                if commands::SELECTING_MOTIONS.contains(&command.name) {
+                    self.mark_motion();
+                }
                 if self.mode == Mode::Normal {
                     // Each normal-mode edit is its own undo step; insert-mode
                     // bursts stay grouped because the mode is no longer Normal
                     // by the time the entering command finishes.
                     self.doc_mut().commit_undo_group();
                 }
+                self.match_op = match_op.map(|op| MatchOp {
+                    after: self.spot(),
+                    ..op
+                });
                 self.count = None;
                 self.active_register = None;
             }
@@ -1561,6 +1616,96 @@ impl Editor {
                 self.active_register = None;
             }
         }
+    }
+
+    /// Where the buffer and its primary selection are right now.
+    fn spot(&self) -> Spot {
+        let doc = self.doc();
+        (self.current, doc.revision, doc.anchor, doc.cursor)
+    }
+
+    /// What is selected now was only come across: a doubled key on it acts on
+    /// the line `at` is on, as it would with nothing selected.
+    pub(crate) fn mark_passing(&mut self, at: usize) {
+        self.passing = Some((self.spot(), at));
+    }
+
+    /// A motion has run: see whether what it selected was only in passing.
+    pub(crate) fn mark_motion(&mut self) {
+        if self.mode == Mode::Normal
+            && !self.extend
+            && self.linewise.is_none()
+            && self.block.is_none()
+        {
+            self.mark_passing(self.caret()); // the line it is drawn on
+        }
+    }
+
+    /// If `key` is a doubling key about to act on a search match — one the
+    /// search selected, not a selection made on purpose — what pressing it
+    /// again needs to know.
+    fn match_op_for(&self, key: Key, command: &str) -> Option<MatchOp> {
+        let KeyCode::Char(c) = key.code else {
+            return None;
+        };
+        let spot = self.spot();
+        let (_, _, anchor, cursor) = spot;
+        let (_, start) = self.passing.filter(|(made, _)| *made == spot)?;
+        let doc = self.doc();
+        let on_match = self.mode == Mode::Normal
+            && !key.ctrl
+            && !key.alt
+            && Self::line_op(c).is_some()
+            && matches!(command, "delete_selection" | "copy")
+            && anchor != cursor
+            && doc.extra.is_empty()
+            && !self.extend
+            && self.linewise.is_none()
+            && self.block.is_none();
+        on_match.then(|| MatchOp {
+            key,
+            count: self.count.unwrap_or(1),
+            register: self.active_register,
+            start,
+            edits: command == "delete_selection",
+            after: spot,
+        })
+    }
+
+    /// The second press of a doubled key on a search match: take back what
+    /// the first did to the match and run the line op where it was.
+    fn double_match_op(&mut self, op: MatchOp) {
+        if op.edits {
+            self.doc_mut().undo();
+        }
+        let doc = self.doc_mut();
+        (doc.anchor, doc.cursor) = (op.start, op.start);
+        // `.` repeats the two presses as the one change they made.
+        if !self.replaying {
+            self.change_keys.insert(0, Input::Key(op.key));
+        }
+        self.active_register = op.register;
+        if let KeyCode::Char(c) = op.key.code {
+            self.run_line_op(c, op.count);
+        }
+    }
+
+    /// Run the line op of a doubled key, as one undo step.
+    fn run_line_op(&mut self, c: char, count: usize) {
+        let Some(command) = Self::line_op(c).and_then(commands::find) else {
+            return;
+        };
+        self.count = Some(count);
+        self.register_fresh = true;
+        (command.func)(self);
+        let doc = self.doc_mut();
+        doc.anchor = doc.cursor;
+        // `cc` is still going: what is typed next belongs to its undo step.
+        if self.mode == Mode::Normal {
+            self.doc_mut().commit_undo_group();
+        }
+        self.count = None;
+        self.active_register = None; // the `"a` prefix was for this op
     }
 
     /// Run a command once per cursor.
@@ -1716,6 +1861,7 @@ impl Editor {
         "theme",
         "install",
         "lsp-install",
+        "lsp-restart",
         "config",
         "config!",
         "wa",
@@ -1858,6 +2004,7 @@ impl Editor {
                 let doc = self.doc_mut();
                 doc.anchor = p;
                 doc.cursor = e;
+                self.mark_passing(p);
             }
             None => self.restore_search_origin(),
         }
@@ -2011,6 +2158,10 @@ impl Editor {
                 Some(name) => self.install_named(name, true),
                 None => self.set_status("Usage: :lsp-install <extension>  e.g. :lsp-install rs"),
             },
+            "lsp-restart" => {
+                self.restart_lsps();
+                self.set_status("language servers restarting");
+            }
             "config" => match Document::open(crate::config::path()) {
                 Ok(doc) => {
                     self.leave_terminal_for_edit();
@@ -2182,8 +2333,7 @@ impl Editor {
         let lsp_changed = self.lsp_table != config.lsp;
         let lsps_restarted = lsp_changed && !self.lsps.is_empty();
         if lsp_changed {
-            self.shutdown_lsps();
-            self.diagnostics.clear();
+            self.restart_lsps();
             self.lsp_table = config.lsp;
         }
 
@@ -2864,6 +3014,215 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dd_after_a_search_deletes_the_whole_line() {
+        let text = "one\n  two three\nfour\nfive\n";
+        for walk in ["/three <enter>", "/o <enter> n n", "/two <enter> *"] {
+            let mut editor = editor_with(text);
+            press(&mut editor, walk);
+            assert_ne!(editor.doc().anchor, editor.doc().cursor, "{walk}");
+            let line = editor.doc().cursor_line();
+            let whole = editor.doc().line(line).to_string();
+            press(&mut editor, "dd");
+            assert_eq!(editor.doc().text.to_string(), text.replace(&whole, ""));
+            assert_eq!(editor.register, whole, "{walk}");
+            // One undo brings the line back whole, match included.
+            press(&mut editor, "u");
+            assert_eq!(editor.doc().text.to_string(), text, "{walk}");
+        }
+        // Counts and named registers carry over from the first press.
+        let mut editor = editor_with(text);
+        press(&mut editor, "/two <enter>");
+        press(&mut editor, "\"a2xx");
+        assert_eq!(editor.doc().text.to_string(), "one\nfive\n");
+        assert_eq!(editor.registers[&'a'], "  two three\nfour\n");
+        // `yy` copies the line and edits nothing.
+        let mut editor = editor_with(text);
+        press(&mut editor, "/two <enter> yy");
+        assert_eq!(editor.doc().text.to_string(), text);
+        assert_eq!(editor.register, "  two three\n");
+    }
+
+    #[test]
+    fn cc_changes_the_line_plain_or_on_a_search_match() {
+        let text = "func main() {\n\tname := \"crow\"\n\tfmt.Println(name)\n}\n";
+        for go in [
+            "j",
+            "j w",
+            "/crow <enter>",
+            "/name <enter>",
+            "/name <enter> n n",
+            "/name <enter> n N",
+        ] {
+            let mut editor = editor_with(text);
+            press(&mut editor, go);
+            // A motion's selection is what `c` copies; put it away first.
+            if go == "j w" {
+                press(&mut editor, ";");
+            }
+            let line = editor.doc().cursor_line();
+            let whole = editor.doc().line(line).to_string();
+            press(&mut editor, "cc");
+            assert_eq!(editor.mode, Mode::Insert, "{go}");
+            assert_eq!(editor.register, whole, "{go}");
+            press(&mut editor, "x ( ) <esc>");
+            let changed = text.replace(&whole, "\tx()\n");
+            assert_eq!(editor.doc().text.to_string(), changed, "{go}");
+            // One undo takes back the typing and the change together.
+            press(&mut editor, "u");
+            assert_eq!(editor.doc().text.to_string(), text, "{go}");
+        }
+    }
+
+    #[test]
+    fn cc_takes_counts_registers_repeats_and_the_edges_of_a_file() {
+        let mut editor = editor_with("a\nb\nc\nd\ne\n");
+        press(&mut editor, "2cc x <esc>");
+        assert_eq!(editor.doc().text.to_string(), "x\nc\nd\ne\n");
+        assert_eq!(editor.register, "a\nb\n");
+        press(&mut editor, "j .");
+        assert_eq!(editor.doc().text.to_string(), "x\nx\ne\n");
+        press(&mut editor, "j \"acc z <esc>");
+        assert_eq!(editor.doc().text.to_string(), "x\nx\nz\n");
+        assert_eq!(editor.registers[&'a'], "e\n");
+        assert_eq!(editor.register, "c\nd\n", "the unnamed one is untouched");
+        // On a match `.` is the same change, wherever the next match is.
+        let mut editor = editor_with("k 1\nj\nk 2\n");
+        press(&mut editor, "/k <enter> cc x <esc>");
+        press(&mut editor, "n .");
+        assert_eq!(editor.doc().text.to_string(), "x\nj\nx\n");
+        // The last line keeps having no newline; nothing is nothing to copy.
+        let mut editor = editor_with("a\nb");
+        press(&mut editor, "j 9cc x <esc>");
+        assert_eq!(editor.doc().text.to_string(), "a\nx");
+        let mut editor = editor_with("");
+        editor.register = "kept".into();
+        press(&mut editor, "cc x <esc>");
+        assert_eq!(editor.doc().text.to_string(), "x");
+        assert_eq!(editor.register, "kept");
+        // With a selection made on purpose, `c` copies it, as ever.
+        let mut editor = editor_with("one two\n");
+        press(&mut editor, "w c");
+        assert_eq!(
+            (editor.mode, editor.register.as_str()),
+            (Mode::Normal, "one ")
+        );
+    }
+
+    #[test]
+    fn dd_after_a_search_repeats_as_dd_and_d_still_as_d() {
+        let mut editor = editor_with("a x\nb x\nc x\nd x\n");
+        press(&mut editor, "/x <enter> dd");
+        press(&mut editor, "n .");
+        assert_eq!(editor.doc().text.to_string(), "c x\nd x\n");
+        // A single `d` stays a change of its own, and `.` followed by a `d`
+        // typed by hand is not a doubled key.
+        press(&mut editor, "n d n .");
+        assert_eq!(editor.doc().text.to_string(), "c \nd \n");
+        let mut editor = editor_with("a x\nb x\nc x\n");
+        press(&mut editor, "/x <enter> d n . d");
+        assert_eq!(editor.doc().text.to_string(), "a \nb \nc x\n");
+        // In a macro it plays back as the line delete it was.
+        let mut editor = editor_with("a x\nb x\nc x\n");
+        press(&mut editor, "/x <enter> qa dd n q @a");
+        assert_eq!(editor.doc().text.to_string(), "c x\n");
+    }
+
+    #[test]
+    fn only_a_search_match_doubles_into_its_line() {
+        // Any key in between, and it was two separate commands.
+        let mut editor = editor_with("one two\nthree\n");
+        press(&mut editor, "/two <enter> d l d");
+        assert_eq!(editor.doc().text.to_string(), "one \nthree\n");
+        // A selection made on purpose is exactly what `d` deletes.
+        for select in [
+            "v",
+            "V",
+            "miw",
+            "maw",
+            "v w",
+            "w v",
+            "w v l",
+            "w miw",
+            "w V",
+            "w A-; A-;",
+            "ga",
+            "C-v w",
+            "/one <enter> v l",
+        ] {
+            let mut once = editor_with("one two\nthree\nfour\n");
+            press(&mut once, &format!("{select} d"));
+            let mut twice = editor_with("one two\nthree\nfour\n");
+            press(&mut twice, &format!("{select} dd"));
+            assert_eq!(once.doc().text, twice.doc().text, "{select}");
+        }
+        // Nor do the matches `s` selects, with or without company.
+        let mut editor = editor_with("one x\ntwo x\n");
+        press(&mut editor, "sx <enter> d");
+        assert_eq!(editor.doc().text.to_string(), "one \ntwo \n");
+    }
+
+    #[test]
+    fn a_doubled_key_after_any_motion_means_the_line() {
+        let text = "a one two\nb (x) two\nc one two\nd\n";
+        let motions = [
+            "w",
+            "b",
+            "e",
+            "W",
+            "B",
+            "E",
+            "3w",
+            "w w",
+            "fw",
+            "tw",
+            "Fx",
+            "Tx",
+            "fo ;",
+            "l",
+            "h",
+            "0",
+            "$",
+            "^",
+            "j",
+            "k",
+            "gg",
+            "G",
+            "/two <enter>",
+            "/two <enter> n",
+            "w /zzz <enter>",
+        ];
+        for motion in motions {
+            let go = |keys: &str| {
+                let mut editor = editor_with(text);
+                press(&mut editor, &format!("j 0 4l {motion} {keys}"));
+                editor
+            };
+            // The line is the one the cursor is on, as after letting go.
+            let gone = go("<esc> dd");
+            let twice = go("dd");
+            assert_eq!(twice.doc().text, gone.doc().text, "{motion} dd");
+            assert_eq!(twice.register, gone.register, "{motion} dd");
+            assert_eq!(go("xx").doc().text, gone.doc().text, "{motion} xx");
+            assert_eq!(go("dd u").doc().text.to_string(), text, "{motion} dd u");
+            assert_eq!(go("yy").register, go("<esc> yy").register, "{motion} yy");
+            let changed = go("cc");
+            assert_eq!(changed.mode, Mode::Insert, "{motion} cc");
+            assert_eq!(changed.doc().text, go("<esc> cc").doc().text, "{motion} cc");
+        }
+        // One press is still exactly what is highlighted, and stays that.
+        let mut editor = editor_with("one two\nthree\n");
+        press(&mut editor, "w d j");
+        assert_eq!(editor.doc().text.to_string(), "two\nthree\n");
+        // Counts and `.` as for any `dd`.
+        let mut editor = editor_with(text);
+        press(&mut editor, "w 2dd");
+        assert_eq!(editor.doc().text.to_string(), "c one two\nd\n");
+        let mut editor = editor_with(text);
+        press(&mut editor, "w dd .");
+        assert_eq!(editor.doc().text.to_string(), "c one two\nd\n");
+    }
+
+    #[test]
     fn n_walks_matches_and_wraps() {
         let mut editor = editor_with("foo x foo y foo");
         press(&mut editor, "/foo");
@@ -3495,6 +3854,99 @@ pub(crate) mod tests {
         editor.close_terminal();
     }
 
+    /// What the terminal shows once `want` is on it, as one line.
+    fn shell_shows(
+        editor: &mut Editor,
+        rx: &std::sync::mpsc::Receiver<Wake>,
+        want: &str,
+    ) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rows = editor.terminal.as_ref().unwrap().screen.text_rows();
+            let text = rows.concat();
+            if text.contains(want) {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never saw {want:?} in {text:?}"
+            );
+            // As the main loop does: output as it comes, and a tick besides.
+            let tick = std::time::Duration::from_millis(20);
+            if let Ok(Wake::Pty(generation, bytes)) = rx.recv_timeout(tick) {
+                editor.terminal_output(generation, &bytes);
+            }
+            editor.terminal_tick();
+        }
+    }
+
+    #[test]
+    fn the_files_path_goes_to_the_prompt_quoted_and_unrun() {
+        let mut editor = editor_with("a\n");
+        let (tx, rx) = std::sync::mpsc::channel();
+        editor.wake_tx = tx;
+        // `cat` repeats a line once Enter sends it, so one copy is an echo
+        // of what was typed and two would be something run.
+        editor.show_terminal_running("cat", &[]);
+        let generation = editor.terminal.as_ref().unwrap().generation;
+        press(&mut editor, "C-w j");
+        editor.doc_mut().path = Some("/x/my dir/it's.js".into());
+        press(&mut editor, "<space> p");
+        assert_eq!(editor.mode, Mode::Terminal);
+        let quoted = "\"/x/my dir/it's.js\"";
+        let seen = shell_shows(&mut editor, &rx, quoted);
+        assert_eq!(seen.matches(quoted).count(), 1);
+        // The window above moves on to another file; `C-w p` goes with it,
+        // from the shell's normal mode too, and lands back in the shell.
+        press(&mut editor, "C-w j");
+        let mut other = Document::empty();
+        other.path = Some("/x/b.js".into());
+        other.modified = true;
+        editor.current = editor.add_document(other);
+        press(&mut editor, "<space> t C-w N C-w p");
+        assert_eq!(editor.mode, Mode::Terminal);
+        let seen = shell_shows(&mut editor, &rx, "/x/b.js");
+        assert_eq!(seen, format!("{quoted}/x/b.js"));
+        assert!(editor.status.contains("not saved"), "{}", editor.status);
+        // Hidden, it comes back as the shell it was.
+        press(&mut editor, "C-w N <space> t <space> p");
+        assert_eq!(editor.window_count(), 2);
+        assert_eq!(editor.terminal.as_ref().unwrap().generation, generation);
+        shell_shows(&mut editor, &rx, "/x/b.js/x/b.js");
+        editor.close_terminal();
+    }
+
+    /// Ravenshell, for one, drops whatever was typed before its prompt.
+    #[test]
+    fn a_path_for_a_new_shell_waits_for_its_prompt() {
+        let mut editor = editor_with("a\n");
+        let (tx, rx) = std::sync::mpsc::channel();
+        editor.wake_tx = tx;
+        // A slow start, then a line editor taking over: it asks where the
+        // cursor is, and reads the answer with whatever came along.
+        let script = "sleep 0.3; stty -icanon -echo; printf '\\033[6n'; \
+            dd bs=64 count=1 >/dev/null 2>&1; printf 'ready>'; cat";
+        editor.show_terminal_running("sh", &["-c".into(), script.into()]);
+        press(&mut editor, "C-w j");
+        editor.doc_mut().path = Some("/x/a.js".into());
+        press(&mut editor, "<space> p");
+        let seen = shell_shows(&mut editor, &rx, "/x/a.js");
+        assert_eq!(seen, "ready>/x/a.js");
+        editor.close_terminal();
+    }
+
+    #[test]
+    fn a_path_the_shell_cannot_be_given_is_refused() {
+        let mut editor = editor_with("a\n");
+        press(&mut editor, "<space> p");
+        assert!(editor.status.contains("no file"), "{}", editor.status);
+        // A newline in a name would be Enter to the shell.
+        editor.doc_mut().path = Some("/x/a\nrm b".into());
+        press(&mut editor, "<space> p");
+        assert!(editor.status.contains("control"), "{}", editor.status);
+        assert!(editor.terminal.is_none(), "no shell was opened for it");
+    }
+
     #[test]
     fn opening_a_file_from_the_terminal_lands_in_a_text_window() {
         let dir = std::env::temp_dir().join(format!("crow-term-{}", std::process::id()));
@@ -3534,10 +3986,7 @@ pub(crate) mod tests {
         press(&mut editor, "i");
         press(&mut editor, "pri");
         editor.show_completions(
-            vec![
-                ("println!".into(), "println!".into(), String::new(), false),
-                ("print!".into(), "print!".into(), String::new(), false),
-            ],
+            serde_json::json!([{"label": "println!"}, {"label": "print!"}]),
             false,
         );
         assert_eq!(editor.completion.as_ref().unwrap().items.len(), 2);
@@ -3552,12 +4001,8 @@ pub(crate) mod tests {
         press(&mut editor, "i");
         press(&mut editor, "ma");
         editor.show_completions(
-            vec![(
-                "max".into(),
-                "max(${1:a}, ${2:b}, $1)$0".into(),
-                String::new(),
-                true,
-            )],
+            serde_json::json!([{"label": "max", "insertTextFormat": 2,
+                "insertText": "max(${1:a}, ${2:b}, $1)$0"}]),
             false,
         );
         press(&mut editor, "<tab> <enter>"); // step into the menu, accept
@@ -3578,10 +4023,7 @@ pub(crate) mod tests {
         let mut editor = editor_with("");
         press(&mut editor, "i");
         press(&mut editor, "pri");
-        editor.show_completions(
-            vec![("println!".into(), "println!".into(), String::new(), false)],
-            false,
-        );
+        editor.show_completions(serde_json::json!([{"label": "println!"}]), false);
         press(&mut editor, "<esc>");
         assert!(editor.completion.is_none());
         assert_eq!(editor.mode, Mode::Normal);
@@ -3757,15 +4199,7 @@ pub(crate) mod tests {
         press(&mut editor, "i");
         press(&mut editor, "p");
         editor.show_completions(
-            vec![
-                ("print!".into(), "print!".into(), String::new(), false),
-                (
-                    "push".into(),
-                    "push".into(),
-                    "Appends an element.".into(),
-                    false,
-                ),
-            ],
+            serde_json::json!([{"label": "print!"}, {"label": "push", "insertText": "push", "detail": "Appends an element."}]),
             false,
         );
         // An LSP menu starts navigated: Tab advances, S-Tab goes back.
@@ -3783,10 +4217,7 @@ pub(crate) mod tests {
         press(&mut editor, "i");
         press(&mut editor, "p");
         editor.show_completions(
-            vec![
-                ("print!".into(), "print!".into(), String::new(), false),
-                ("push".into(), "push".into(), String::new(), false),
-            ],
+            serde_json::json!([{"label": "print!"}, {"label": "push"}]),
             false,
         );
         press(&mut editor, "u"); // types through the menu
@@ -3796,6 +4227,186 @@ pub(crate) mod tests {
         assert_eq!(editor.doc().text.to_string(), "push");
     }
 
+    fn labels(editor: &Editor) -> Vec<&str> {
+        let menu = editor.completion.as_ref().expect("a menu");
+        menu.items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_long_completion_list_is_filtered_before_it_is_cut() {
+        let mut editor = editor_with("");
+        press(&mut editor, "i doc");
+        let mut items: Vec<serde_json::Value> = (0..2000)
+            .map(|i| serde_json::json!({"label": format!("other{i}")}))
+            .collect();
+        items.push(serde_json::json!({"label": "document"}));
+        editor.show_completions(items.into(), true);
+        assert_eq!(labels(&editor), ["document"]);
+        // More matches than are worth keeping: the rest are a keystroke away.
+        let many: Vec<serde_json::Value> = (0..2000)
+            .map(|i| serde_json::json!({"label": format!("doc{i}")}))
+            .collect();
+        editor.show_completions(many.into(), true);
+        assert!(editor.completion.as_ref().unwrap().incomplete);
+    }
+
+    #[test]
+    fn completions_follow_the_servers_order_filter_and_range() {
+        let mut editor = editor_with("");
+        press(&mut editor, "i pr");
+        let list = serde_json::json!({"isIncomplete": false, "items": [
+            {"label": "print", "sortText": "2"},
+            {"label": "•private", "filterText": "private", "sortText": "1"},
+            {"label": "prune", "filterText": "xprune"}
+        ]});
+        editor.show_completions(list, false);
+        assert_eq!(labels(&editor), ["•private", "print"]);
+        // A server's word can be longer than ours: CSS names have hyphens.
+        let mut editor = editor_with("");
+        press(&mut editor, "i");
+        for c in "background-co".chars() {
+            editor.handle_key(Key::char(c));
+        }
+        let range = serde_json::json!({"start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 13}});
+        editor.show_completions(
+            serde_json::json!([{"label": "background-color",
+                "textEdit": {"range": range, "newText": "background-color"}},
+                {"label": "color"}]),
+            false,
+        );
+        // `color` names no range, so it goes by the word: `co`.
+        assert_eq!(labels(&editor), ["background-color", "color"]);
+        press(&mut editor, "l <enter>");
+        assert_eq!(editor.doc().text.to_string(), "background-color");
+    }
+
+    #[test]
+    fn accepting_a_completion_takes_its_spelling_at_every_cursor() {
+        let mut editor = editor_with("\n\n");
+        press(&mut editor, "C i hashm");
+        assert_eq!(editor.doc().extra.len(), 1);
+        editor.show_completions(serde_json::json!([{"label": "HashMap"}]), false);
+        press(&mut editor, "<enter> x");
+        assert_eq!(editor.doc().text.to_string(), "HashMapx\nHashMapx\n");
+    }
+
+    #[test]
+    fn a_partial_completion_list_is_asked_for_again_as_you_type() {
+        let mut editor = editor_with("");
+        editor.doc_mut().path = Some("a.rs".into());
+        press(&mut editor, "i ab");
+        let list = |incomplete: bool| {
+            serde_json::json!({"isIncomplete": incomplete,
+                "items": [{"label": "abcd"}, {"label": "abcx"}]})
+        };
+        editor.lsp_completion_pending = None;
+        editor.show_completions(list(false), false);
+        press(&mut editor, "c");
+        assert_eq!(editor.lsp_completion_pending, None, "it was all there");
+        editor.show_completions(list(true), false);
+        press(&mut editor, "<down>");
+        // The answer keeps the place, and the manners, of the menu it renews.
+        editor.show_completions(list(true), true);
+        let menu = editor.completion.as_ref().unwrap();
+        assert_eq!((menu.selected, menu.navigated), (1, true));
+        press(&mut editor, "d");
+        assert_eq!(editor.lsp_completion_pending, Some("completion_typed"));
+    }
+
+    fn import(line: usize) -> serde_json::Value {
+        let at = serde_json::json!({"line": line, "character": 0});
+        serde_json::json!([{"range": {"start": at, "end": at}, "newText": "use m;\n"}])
+    }
+
+    #[test]
+    fn a_completion_brings_its_import_in_the_same_undo_step() {
+        let mut editor = editor_with("fn f() {}\n");
+        press(&mut editor, "o Ma");
+        editor.show_completions(
+            serde_json::json!([{"label": "Map", "additionalTextEdits": import(0)}]),
+            false,
+        );
+        press(&mut editor, "<enter> ;");
+        assert_eq!(editor.doc().text.to_string(), "use m;\nfn f() {}\nMap;\n");
+        press(&mut editor, "<esc> u");
+        assert_eq!(editor.doc().text.to_string(), "fn f() {}\n");
+    }
+
+    /// The import usually has to be asked for, and typing doesn't wait.
+    #[test]
+    fn an_import_that_arrives_late_goes_in_only_where_it_still_fits() {
+        let accept = |then: &str, edits: serde_json::Value| {
+            let mut editor = editor_with("fn f() {}\n");
+            press(&mut editor, "o Ma");
+            let before = editor.doc().text.clone();
+            editor.show_completions(serde_json::json!([{"label": "Map"}]), false);
+            press(&mut editor, "<enter>");
+            // With a server to ask, this is what waits for its answer.
+            let start = before.len_chars() - 3;
+            editor.accepted = Some(Accepted {
+                doc: 0,
+                before,
+                start,
+            });
+            press(&mut editor, then);
+            editor.apply_accepted(edits.as_array().unwrap());
+            press(&mut editor, "!");
+            (editor.doc().text.to_string(), editor.status.clone())
+        };
+        let (text, _) = accept("( x", import(0));
+        assert_eq!(
+            text, "use m;\nfn f() {}\nMap(x!)\n",
+            "the cursor rides along"
+        );
+        // The text above has changed, or the edit isn't above: left out.
+        let (text, _) = accept("<esc> gg i y", import(0));
+        assert_eq!(text, "y!fn f() {}\nMap\n");
+        let (text, _) = accept(";", import(2));
+        assert_eq!(text, "fn f() {}\nMap;!\n");
+        let (text, _) = accept(";", serde_json::json!([]));
+        assert_eq!(text, "fn f() {}\nMap;!\n");
+    }
+
+    #[test]
+    fn several_places_to_go_open_a_picker_and_one_is_gone_to() {
+        let mut editor = editor_with("a\nb\n");
+        let at = |line| lsp::Location {
+            path: "/x/none.rs".into(),
+            line,
+            col: 0,
+        };
+        editor.show_locations("implementation", vec![]);
+        assert_eq!(editor.status, "no implementation found");
+        editor.show_locations("implementation", vec![at(1), at(1), at(4)]);
+        assert_eq!(editor.mode, Mode::Picker);
+        assert_eq!(editor.picker.as_ref().unwrap().items.len(), 2);
+        press(&mut editor, "<esc>");
+        editor.show_locations("references", vec![at(0), at(1)]);
+        assert_eq!(editor.mode, Mode::Picker);
+        press(&mut editor, "<esc>");
+        editor.show_locations("definition", vec![at(1), at(1)]);
+        assert_eq!(editor.mode, Mode::Normal, "the same place twice is one");
+    }
+
+    #[test]
+    fn lsp_restart_gives_every_server_a_fresh_start() {
+        let mut editor = editor_with("x\n");
+        editor
+            .lsps
+            .push(lsp::Client::spawn(Path::new("."), "cat").expect("cat"));
+        editor.lsp_failed.insert("broken-server".into());
+        editor.diagnostics.insert("/x/a.rs".into(), Vec::new());
+        for c in ":lsp-restart".chars() {
+            editor.handle_key(Key::char(c));
+        }
+        press(&mut editor, "<enter>");
+        assert!(editor.lsps.is_empty() && editor.lsp_failed.is_empty());
+        assert!(editor.diagnostics.is_empty());
+        assert_eq!(editor.status, "language servers restarting");
+        assert_eq!(editor.doc().text.to_string(), "x\n");
+    }
+
     /// The list crow asks the server for while you type replaces the
     /// buffer-word popup, so it has to keep that popup's manners.
     #[test]
@@ -3803,10 +4414,7 @@ pub(crate) mod tests {
         let mut editor = editor_with("");
         press(&mut editor, "i");
         press(&mut editor, "pri");
-        editor.show_completions(
-            vec![("println".into(), "println".into(), String::new(), false)],
-            true,
-        );
+        editor.show_completions(serde_json::json!([{"label": "println"}]), true);
         assert_eq!(editor.completion.as_ref().unwrap().items.len(), 1);
         press(&mut editor, "<enter>");
         assert_eq!(editor.doc().text.to_string(), "pri\n");
@@ -3815,14 +4423,8 @@ pub(crate) mod tests {
         // And an answer that arrives too late to match what has been typed
         // since leaves the popup that is up alone instead of closing it.
         press(&mut editor, "pri");
-        editor.show_completions(
-            vec![("println".into(), "println".into(), String::new(), false)],
-            true,
-        );
-        editor.show_completions(
-            vec![("zzz".into(), "zzz".into(), String::new(), false)],
-            true,
-        );
+        editor.show_completions(serde_json::json!([{"label": "println"}]), true);
+        editor.show_completions(serde_json::json!([{"label": "zzz"}]), true);
         assert!(
             editor.completion.is_some(),
             "a stale typed list closed the popup"
@@ -4090,11 +4692,8 @@ pub(crate) mod tests {
             editor.handle_key(Key::char(c));
         }
         let completion = editor.completion.as_ref().expect("path menu popped");
-        assert!(completion.items.iter().any(|(label, _)| label == "sub/"));
-        assert!(completion
-            .items
-            .iter()
-            .any(|(label, _)| label == "notes.txt"));
+        assert!(completion.items.iter().any(|c| c.label == "sub/"));
+        assert!(completion.items.iter().any(|c| c.label == "notes.txt"));
         press(&mut editor, "n");
         press(&mut editor, "<tab> <enter>");
         assert!(editor.doc().text.to_string().ends_with("/notes.txt"));
@@ -4108,7 +4707,7 @@ pub(crate) mod tests {
         press(&mut editor, "pri"); // two identifier chars trigger the menu
         let completion = editor.completion.as_ref().expect("menu popped");
         assert!(!completion.navigated);
-        assert_eq!(completion.items[0].0, "printer");
+        assert_eq!(completion.items[0].label, "printer");
         // Tab steps into the list, Enter accepts.
         press(&mut editor, "<tab> <enter>");
         assert_eq!(editor.doc().text.to_string(), "printer value printer");
@@ -4403,6 +5002,151 @@ pub(crate) mod tests {
         press(&mut editor, "j $ a");
         press(&mut editor, "}");
         assert_eq!(editor.doc().text.to_string(), "{\n    }");
+    }
+
+    #[test]
+    fn typing_a_js_class_leaves_no_extra_closers() {
+        let mut editor = editor_with("");
+        press(&mut editor, "i");
+        for c in "class A {\nadd(a, b) {\nif (a) {\nreturn [\na,\n];\n}\nreturn { a };\n}\n\nsub() {\n}\n}\n"
+            .chars()
+        {
+            let key = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+            editor.handle_key(Key {
+                code: key,
+                ctrl: false,
+                alt: false,
+            });
+        }
+        let want = "class A {\n    add(a, b) {\n        if (a) {\n            return [\n                a,\n            ];\n        }\n        return { a };\n    }\n    \n    sub() {\n    }\n}\n";
+        assert_eq!(editor.doc().text.to_string(), want);
+    }
+
+    #[test]
+    fn a_closer_on_a_blank_line_steps_onto_the_one_waiting_below() {
+        // Blank lines on the way down go, as if the closer had been typed.
+        let mut editor = editor_with("f({\n\ta\n\t\n\n})\nz");
+        press(&mut editor, "jj A }");
+        assert_eq!(editor.doc().text.to_string(), "f({\n\ta\n})\nz");
+        press(&mut editor, ") ;");
+        assert_eq!(editor.doc().text.to_string(), "f({\n\ta\n});\nz");
+        // One undo takes the typing back and the blank lines return.
+        press(&mut editor, "<esc> u");
+        assert_eq!(editor.doc().text.to_string(), "f({\n\ta\n\t\n\n})\nz");
+    }
+
+    /// An insert session in a JavaScript buffer holding `text`: `keys` a
+    /// character at a time, with `\n` as Enter, and `<…>` as the key it names.
+    fn js(text: &str, keys: &str) -> String {
+        let mut editor = editor_with(text);
+        editor.doc_mut().path = Some("a.js".into());
+        press(&mut editor, "i");
+        let mut rest = keys;
+        while let Some(c) = rest.chars().next() {
+            let named = (c == '<').then(|| rest.find('>')).flatten();
+            let len = named.map_or(c.len_utf8(), |end| end + 1);
+            let key = match c {
+                '\n' => "<enter>",
+                ' ' => "<space>",
+                _ => &rest[..len],
+            };
+            press(&mut editor, key);
+            rest = &rest[len..];
+        }
+        let out = editor.doc().text.to_string();
+        out
+    }
+
+    #[test]
+    fn a_closer_after_code_replaces_the_one_crow_put_below() {
+        assert_eq!(js("", "if (x) {\ny();}"), "if (x) {\n    y();}");
+        assert_eq!(js("", "f(() => {\ny(); });"), "f(() => {\n    y(); });");
+        assert_eq!(js("", "a([\n1]);"), "a([\n    1]);");
+        // After a string or a comment that has ended, too.
+        assert_eq!(js("", "{\ny = \"b\"}"), "{\n    y = \"b\"}");
+        // Nested: each takes its own, and the rest stay where they are.
+        assert_eq!(
+            js("", "class A {\ngo() {\nreturn 1; }\n}"),
+            "class A {\n    go() {\n        return 1; }\n}"
+        );
+        assert_eq!(js("", "{\n{\na}"), "{\n    {\n        a}\n}");
+        assert_eq!(js("", "{\n{\na}}"), "{\n    {\n        a}}");
+        assert_eq!(js("", "if (x) {\na = {b}"), "if (x) {\n    a = {b}\n}");
+        assert_eq!(js("", "if (x) {\na = {b}}"), "if (x) {\n    a = {b}}");
+        // Edits above it and trips around the buffer don't lose track of it.
+        assert_eq!(
+            js("", "{\na\nb<up><home>\n<up>cc<down><down><end>}"),
+            "{\ncc\n    a\n    b}"
+        );
+        assert_eq!(js("", "{\nab<bs><bs>c<down><up><end>}"), "{\n    c}");
+    }
+
+    #[test]
+    fn a_closer_after_code_never_takes_one_the_user_wrote() {
+        // In the file already, whether or not Enter moved it down just now.
+        assert_eq!(js("{\n    y();\n}\n", "<down><end>}"), "{\n    y();}\n}\n");
+        assert_eq!(js("{}", "<right>\ny}"), "{\n    y}\n}");
+        // Typed over: theirs from then on.
+        assert_eq!(js("", "{}<left>\ny}"), "{\n    y}\n}");
+        // Crow's was deleted, and the next one down is the user's.
+        assert_eq!(js("\n}", "{\ny<down><end><bs><up><end>}"), "{\n    y}\n\n}");
+        assert_eq!(
+            js("\n}", "{\ny<down><home><del><up><end>}"),
+            "{\n    y}\n\n}"
+        );
+        // Deleted and typed again: the same text, and the user's.
+        assert_eq!(js("", "{\ny<down><end><bs>}<up><end>}"), "{\n    y}\n}");
+        // From an earlier insert session, or brought back by undo and redo.
+        for between in ["<esc> A", "<esc> u C-r gg j A"] {
+            let mut editor = editor_with("");
+            editor.doc_mut().path = Some("a.js".into());
+            press(&mut editor, &format!("i {{ <enter> y {between} }}"));
+            assert_eq!(editor.doc().text.to_string(), "{\n    y}\n}", "{between}");
+        }
+    }
+
+    #[test]
+    fn a_closer_in_a_comment_or_string_or_out_of_place_is_just_typed() {
+        assert_eq!(js("", "{\n// a}"), "{\n    // a}\n}");
+        assert_eq!(js("", "{\n/* a}"), "{\n    /* a}\n}");
+        assert_eq!(js("", "{\ny = \"a}"), "{\n    y = \"a}\"\n}");
+        assert_eq!(js("", "{\ny = `a\nb}"), "{\n    y = `a\n    b}\n}");
+        // Another kind, code in between, or an inner block still open.
+        assert_eq!(js("", "{\ny)"), "{\n    y)\n}");
+        assert_eq!(js("", "{\na\nb<up>}"), "{\n    a}\n    b\n}");
+        // No grammar to tell a comment by: left alone.
+        let mut editor = editor_with("");
+        press(&mut editor, "i { <enter> y }");
+        assert_eq!(editor.doc().text.to_string(), "{\n    y}\n}");
+        // One undo takes back the whole of it, and redo brings it back.
+        let mut editor = editor_with("");
+        editor.doc_mut().path = Some("a.js".into());
+        press(&mut editor, "i { <enter> y } <esc> u");
+        assert_eq!(editor.doc().text.to_string(), "");
+        press(&mut editor, "C-r");
+        assert_eq!(editor.doc().text.to_string(), "{\n    y}");
+    }
+
+    #[test]
+    fn a_closer_that_is_really_missing_is_still_typed() {
+        // The `}` below belongs to the outer block: `if` has none yet.
+        let mut editor = editor_with("f {\n    if x {\n        y\n        \n}");
+        press(&mut editor, "3j A }");
+        assert_eq!(
+            editor.doc().text.to_string(),
+            "f {\n    if x {\n        y\n    }\n}"
+        );
+        // Text, or a different closer, in between: typed as is.
+        let mut editor = editor_with("{\n    \n    a\n}");
+        press(&mut editor, "j A }");
+        assert_eq!(editor.doc().text.to_string(), "{\n}\n    a\n}");
+        let mut editor = editor_with("{\n    \n)");
+        press(&mut editor, "j A }");
+        assert_eq!(editor.doc().text.to_string(), "{\n}\n)");
+        // After code on the line it is typed too, as in a comment.
+        let mut editor = editor_with("{\n    // a\n}");
+        press(&mut editor, "j A }");
+        assert_eq!(editor.doc().text.to_string(), "{\n    // a}\n}");
     }
 
     #[test]

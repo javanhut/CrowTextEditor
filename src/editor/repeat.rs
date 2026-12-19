@@ -163,6 +163,8 @@ impl Editor {
         }
         self.replaying = was;
         self.replay_depth -= 1;
+        // A key typed by hand after a replay never doubles the replay's last.
+        self.match_op = None;
         true
     }
 

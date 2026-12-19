@@ -64,9 +64,12 @@ impl Editor {
         }
     }
 
-    pub(crate) fn show_references(&mut self, locs: Vec<lsp::Location>) {
+    /// Go to the one place the server named, or pick from several.
+    pub(crate) fn show_locations(&mut self, what: &str, mut locs: Vec<lsp::Location>) {
+        let mut seen = std::collections::HashSet::new();
+        locs.retain(|l| seen.insert((l.path.clone(), l.line, l.col)));
         match locs.len() {
-            0 => self.set_status("no references found"),
+            0 => self.set_status(format!("no {what} found")),
             1 => {
                 let l = &locs[0];
                 self.jump_to(l.path.clone(), l.line, l.col);
@@ -74,7 +77,7 @@ impl Editor {
             n => {
                 let items = self.location_items(&locs);
                 self.open_picker(Picker::new(
-                    format!("references ({n})"),
+                    format!("{}s ({n})", what.trim_end_matches('s')),
                     crate::picker::Kind::Locations { locs },
                     items,
                 ));
@@ -471,35 +474,9 @@ impl Editor {
     /// edits — which the protocol forbids — are dropped rather than trusted.
     pub(crate) fn apply_text_edits(&mut self, idx: usize, edits: &[Value]) -> bool {
         let doc = &mut self.documents[idx];
-        let mut changes: Vec<(usize, usize, String)> = edits
-            .iter()
-            .filter_map(|e| {
-                let from = lsp_offset(doc, &e["range"]["start"])?;
-                let to = lsp_offset(doc, &e["range"]["end"])?;
-                Some((
-                    from.min(to),
-                    from.max(to),
-                    e["newText"].as_str()?.to_string(),
-                ))
-            })
-            .collect();
-        // Stable: two inserts at one spot keep the order the server gave.
-        changes.sort_by_key(|c| (c.0, c.1));
-        let mut last = 0;
-        changes.retain(|c| {
-            let fits = c.0 >= last;
-            if fits {
-                last = c.1;
-            }
-            fits
-        });
-        if changes.is_empty() {
+        let Some(tx) = text_edits(doc, edits) else {
             return false;
-        }
-        let tx = Transaction::change(
-            &doc.text,
-            changes.into_iter().map(|(f, t, s)| (f, t, Some(s))),
-        );
+        };
         let (cursor, anchor) = (tx.map_pos(doc.cursor, false), tx.map_pos(doc.anchor, false));
         doc.commit_undo_group();
         doc.apply(tx, cursor);
@@ -507,6 +484,38 @@ impl Editor {
         doc.clamp_cursor(false);
         doc.commit_undo_group();
         true
+    }
+
+    /// The edits that come with the completion just accepted — the import it
+    /// needs. They are stated against the text from before it went in, which
+    /// above the completion is the text still: edits there fit as they are,
+    /// and join the undo step of the typing. Anything else is left out.
+    pub(crate) fn apply_accepted(&mut self, edits: &[Value]) {
+        let Some(Accepted { doc, before, start }) = self.accepted.take() else {
+            return;
+        };
+        let typing = self.mode == Mode::Insert && doc == self.current;
+        let Some(doc) = self.documents.get_mut(doc).filter(|_| !edits.is_empty()) else {
+            return;
+        };
+        let fits = doc.text.len_chars() >= start
+            && doc.text.slice(..start) == before.slice(..start)
+            && edits
+                .iter()
+                .all(|e| lsp_offset(doc, &e["range"]["end"]).is_some_and(|end| end <= start));
+        if !fits {
+            self.set_status("completed, without its import — space a can add it");
+            return;
+        }
+        let Some(tx) = text_edits(doc, edits) else {
+            return;
+        };
+        let (cursor, anchor) = (tx.map_pos(doc.cursor, false), tx.map_pos(doc.anchor, false));
+        doc.apply(tx, cursor);
+        doc.anchor = anchor;
+        if !typing {
+            doc.commit_undo_group();
+        }
     }
 
     // ---- formatting ---------------------------------------------------------
@@ -701,6 +710,39 @@ impl Editor {
 }
 
 /// An LSP `Position` as a char offset into `doc`, clamped into the text.
+/// LSP TextEdits as one transaction; `None` if there is nothing to do.
+fn text_edits(doc: &crate::document::Document, edits: &[Value]) -> Option<Transaction> {
+    let mut changes: Vec<(usize, usize, String)> = edits
+        .iter()
+        .filter_map(|e| {
+            let from = lsp_offset(doc, &e["range"]["start"])?;
+            let to = lsp_offset(doc, &e["range"]["end"])?;
+            Some((
+                from.min(to),
+                from.max(to),
+                e["newText"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    // Stable: two inserts at one spot keep the order the server gave.
+    changes.sort_by_key(|c| (c.0, c.1));
+    let mut last = 0;
+    changes.retain(|c| {
+        let fits = c.0 >= last;
+        if fits {
+            last = c.1;
+        }
+        fits
+    });
+    if changes.is_empty() {
+        return None;
+    }
+    Some(Transaction::change(
+        &doc.text,
+        changes.into_iter().map(|(f, t, s)| (f, t, Some(s))),
+    ))
+}
+
 fn lsp_offset(doc: &crate::document::Document, pos: &Value) -> Option<usize> {
     let line = pos["line"].as_u64()? as usize;
     let col = pos["character"].as_u64()? as usize;

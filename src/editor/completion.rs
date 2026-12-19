@@ -110,16 +110,14 @@ impl Editor {
             // lets `insert_typed` handle the key with autoclose intact.
             KeyCode::Char(c) if !key.ctrl && !key.alt && (c.is_alphanumeric() || c == '_') => {
                 // Type through the menu: insert the char and narrow the list.
-                completion.prefix.push(c);
-                let prefix = completion.prefix.to_lowercase();
-                completion
-                    .items
-                    .retain(|(label, _)| label.to_lowercase().starts_with(&prefix));
-                completion.selected = 0;
-                let empty = completion.items.is_empty();
+                let incomplete = completion.incomplete;
                 self.doc_mut().insert_at_cursor(&c.to_string());
-                if empty {
-                    self.completion = None;
+                self.narrow_completion();
+                if incomplete
+                    && self.lsp_completion_pending.is_none()
+                    && self.current_server_command().is_some()
+                {
+                    self.lsp_completion_pending = Some("completion_typed");
                 }
                 true
             }
@@ -142,21 +140,64 @@ impl Editor {
         if !c.navigated {
             return;
         }
-        let Some((label, _)) = c.items.get(c.selected) else {
+        let Some(item) = c.items.get(c.selected) else {
             return;
         };
-        if c.docs.contains_key(label) {
+        if item.docs.is_some() || item.raw.is_null() {
             return;
         }
-        let label = label.clone();
+        let raw = item.raw.clone();
         let Some(lsp) = self.current_client() else {
             return;
         };
-        lsp.resolve_completion(&label);
+        lsp.resolve_completion(raw, false);
         // A placeholder, so cycling back over the item doesn't re-request;
         // the resolve response overwrites it.
         if let Some(c) = self.completion.as_mut() {
-            c.docs.insert(label, String::new());
+            c.items[c.selected].docs = Some(String::new());
+        }
+    }
+
+    /// The rest of a menu item came in: its docs, and the edits it brings.
+    pub(crate) fn completion_resolved(&mut self, item: serde_json::Value) {
+        let Some(full) = lsp::Candidate::offered(item, "") else {
+            return;
+        };
+        let waiting = self.completion.as_mut().and_then(|c| {
+            c.items
+                .iter_mut()
+                .find(|i| i.label == full.label && !i.resolved && i.docs.as_deref() == Some(""))
+        });
+        if let Some(waiting) = waiting {
+            waiting.docs = full.docs.or(waiting.docs.take());
+            waiting.raw = full.raw;
+            waiting.resolved = true;
+        }
+    }
+
+    /// The `n` chars before the cursor.
+    pub(crate) fn typed_text(&self, n: usize) -> String {
+        let doc = self.doc();
+        let from = doc.cursor.saturating_sub(n);
+        doc.text.slice(from..doc.cursor).to_string()
+    }
+
+    /// One more character has been typed: keep the items that still match.
+    fn narrow_completion(&mut self) {
+        let Some(mut menu) = self.completion.take() else {
+            return;
+        };
+        let mut last = (0, String::new());
+        menu.items.retain_mut(|item| {
+            item.typed += 1;
+            if item.typed != last.0 {
+                last = (item.typed, self.typed_text(item.typed).to_lowercase());
+            }
+            item.matches(&last.1)
+        });
+        menu.selected = 0;
+        if !menu.items.is_empty() {
+            self.completion = Some(menu);
         }
     }
 
@@ -164,49 +205,77 @@ impl Editor {
         let Some(completion) = self.completion.take() else {
             return;
         };
-        let Some((label, text)) = completion.items.get(completion.selected) else {
+        let Some(item) = completion.items.into_iter().nth(completion.selected) else {
             return;
         };
-        let prefix_chars = completion.prefix.chars().count();
+        let typed = self.typed_text(item.typed);
+        let doc = self.doc();
+        self.accepted = Some(Accepted {
+            doc: self.current,
+            before: doc.text.clone(),
+            start: doc.cursor.saturating_sub(item.typed),
+        });
         // ponytail: snippets expand at the primary cursor only, and `.` or a
         // macro replays the plain text without the tab stops.
-        if completion.snippets.contains(label) && self.doc().extra.is_empty() {
+        let plain = if item.snippet {
+            crate::lsp::parse_snippet(&item.text).0
+        } else {
+            item.text.clone()
+        };
+        if item.snippet && self.doc().extra.is_empty() {
             let doc = self.doc_mut();
-            let from = doc.cursor.saturating_sub(prefix_chars);
+            let from = doc.cursor.saturating_sub(item.typed);
             doc.delete_range(from, doc.cursor);
-            self.doc_mut().insert_snippet(text);
-            let plain = crate::lsp::parse_snippet(text).0;
-            self.completion_effect = Some(Input::Complete(prefix_chars, plain));
+            self.doc_mut().insert_snippet(&item.text);
+            self.completion_effect = Some(Input::Complete(item.typed, plain));
             self.keep_selection = true;
+            self.finish_accept(item);
             return;
         }
-        let text = &if completion.snippets.contains(label) {
-            crate::lsp::parse_snippet(text).0
+        let entered_dir = plain.ends_with('/');
+        if let Some(suffix) = plain.strip_prefix(&typed) {
+            // What was typed stands; append the rest at every cursor.
+            self.doc_mut().insert_at_cursor(suffix);
+            self.completion_effect = Some(Input::Complete(0, suffix.to_string()));
         } else {
-            text.clone()
-        };
-        let entered_dir = text.ends_with('/');
-        if text
-            .to_lowercase()
-            .starts_with(&completion.prefix.to_lowercase())
-        {
-            // The typed prefix stands; append the rest at every cursor.
-            let suffix: String = text.chars().skip(prefix_chars).collect();
-            self.doc_mut().insert_at_cursor(&suffix);
-            self.completion_effect = Some(Input::Complete(0, suffix));
-        } else {
-            // ponytail: replacement completions rewrite the primary cursor
-            // only; per-cursor replacement when multi-cursor completion itches.
+            // It doesn't — `hashm` for `HashMap` — so it is replaced, at
+            // every cursor that has typed the same.
             let doc = self.doc_mut();
-            let from = doc.cursor.saturating_sub(prefix_chars);
-            doc.delete_range(from, doc.cursor);
-            let text = text.clone();
-            self.doc_mut().insert_at_cursor(&text);
-            self.completion_effect = Some(Input::Complete(prefix_chars, text));
+            let mut ends: Vec<usize> = std::iter::once(doc.cursor)
+                .chain(doc.extra.iter().map(|&(_, c)| c))
+                .filter(|&end| {
+                    end >= item.typed && doc.text.slice(end - item.typed..end) == typed.as_str()
+                })
+                .collect();
+            ends.sort_unstable();
+            ends.dedup();
+            let tx = crate::transaction::Transaction::change(
+                &doc.text,
+                ends.iter()
+                    .map(|&end| (end - item.typed, end, Some(plain.clone()))),
+            );
+            let cursor = tx.map_pos(doc.cursor, false);
+            doc.apply(tx, cursor);
+            self.completion_effect = Some(Input::Complete(item.typed, plain));
         }
+        self.finish_accept(item);
         // Accepting a directory rolls straight into listing its contents.
         if entered_dir {
             self.maybe_autocomplete();
+        }
+    }
+
+    /// See to the edits an accepted item makes elsewhere: the ones it came
+    /// with, or the ones the server has yet to work out.
+    fn finish_accept(&mut self, item: lsp::Candidate) {
+        match item.raw["additionalTextEdits"].as_array() {
+            Some(edits) if !edits.is_empty() => self.apply_accepted(edits),
+            _ if item.raw.is_null() || item.resolved => self.accepted = None,
+            _ => {
+                if let Some(lsp) = self.current_client() {
+                    lsp.resolve_completion(item.raw, true);
+                }
+            }
         }
     }
 
