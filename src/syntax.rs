@@ -542,7 +542,7 @@ pub fn group_at(spans: &[(usize, usize, u8)], pos: usize) -> u8 {
 // what needs a parser.
 
 /// Reserved words (`token_map` in the Oxigen lexer) plus the parser's
-/// contextual ones: `includes`, `main`, `hidden`.
+/// contextual ones: `else`, `includes`, `main`, `hidden`.
 const OXIGEN_KEYWORDS: &[&str] = &[
     "and",
     "as",
@@ -550,6 +550,7 @@ const OXIGEN_KEYWORDS: &[&str] = &[
     "converge",
     "diverge",
     "each",
+    "else",
     "enum",
     "fail",
     "from",
@@ -581,9 +582,10 @@ const OXIGEN_KEYWORDS: &[&str] = &[
 /// Built-in functions, colored like the functions they are even where they
 /// are passed around rather than called.
 const OXIGEN_BUILTINS: &[&str] = &[
-    "byte", "cancel", "chars", "chr", "error", "first", "float", "has", "insert", "int",
-    "is_error", "is_value", "keys", "last", "len", "ord", "print", "println", "push", "range",
-    "remove", "rest", "set", "str", "tuple", "type", "uint", "values",
+    "byte", "cancel", "chars", "chr", "clear", "copy", "error", "extend", "first", "float", "has",
+    "insert", "int", "is_error", "is_value", "keys", "last", "len", "ord", "pop", "print",
+    "println", "push", "range", "remove", "rest", "set", "str", "tuple", "type", "uint", "values",
+    "vec2", "vec3", "vec4",
 ];
 
 const OXIGEN_CONSTANTS: &[&str] = &["True", "False", "None"];
@@ -806,6 +808,19 @@ mod tests {
         assert_eq!(at("True"), 6);
         assert_eq!(at("42"), 6);
         assert_eq!(at("    p <Point>"), 0); // a plain binding stays uncolored
+    }
+
+    /// `else` is a keyword of `choose`, and a builtin is colored even where it
+    /// is passed around rather than called.
+    #[test]
+    fn oxigen_else_and_uncalled_builtins_are_colored() {
+        let src = "choose n {\n    else -> f(pop, vec3)\n}\n";
+        let text = Rope::from_str(src);
+        let syntax = highlight(Some(Path::new("x.oxi")), &text, None).unwrap();
+        let at = |needle: &str| group_at(&syntax.spans, src.find(needle).unwrap());
+        assert_eq!(at("else"), 3);
+        assert_eq!(at("pop"), 4);
+        assert_eq!(at("vec3"), 4);
     }
 
     /// The `<` heuristic must not turn every comparison into a type.
